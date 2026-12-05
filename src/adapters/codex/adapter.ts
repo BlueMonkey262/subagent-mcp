@@ -144,32 +144,34 @@ export class CodexAdapter implements BackendAdapter {
 
   async spawn(request: SpawnRequest): Promise<AdapterTurn> {
     validateRequest(request.model, request.cwd);
+    const policies = codexPolicies(request.env);
     const session = this.#launch(request);
     await this.#handshake(session);
     const threadStart = await this.#request(session, "thread/start", {
       cwd: request.cwd,
       model: request.model,
       ...(request.modelProvider === undefined ? {} : { modelProvider: request.modelProvider }),
-      approvalPolicy: "on-request",
-      sandboxPolicy: { type: "workspaceWrite", networkAccess: false, writableRoots: [request.cwd] },
+      ...threadPolicies(policies),
     });
     const threadId = requireString(get(threadStart, "thread", "id"), "thread/start response thread.id");
     session.threadId = threadId;
     this.#sessions.set(threadId, session);
     this.#launches.delete(session);
     this.#emit(session, "thread.started", { threadId });
-    await this.#startTurn(session, request.prompt, request.timeoutMs, request.reasoningEffort);
+    this.#reportReviewer(session, threadStart.approvalsReviewer);
+    await this.#startTurn(session, request.prompt, request.timeoutMs, request.reasoningEffort, turnPolicies(policies, request.cwd));
     return { agentId: threadId, turnId: requireString(session.currentTurn.id, "turn id"), backend: this.backend };
   }
 
   async resume(request: ResumeRequest): Promise<AdapterTurn> {
     validateRequest(request.model, request.cwd);
+    const policies = codexPolicies(request.env);
     const existing = this.#sessions.get(request.agentId);
     if (existing && !existing.exited) {
       if (!existing.currentTurn.terminal) {
         throw new CodexAdapterError(`Codex thread ${request.agentId} already has an active turn`, { agentId: request.agentId });
       }
-      await this.#startTurn(existing, request.prompt, request.timeoutMs, request.reasoningEffort);
+      await this.#startTurn(existing, request.prompt, request.timeoutMs, request.reasoningEffort, turnPolicies(policies, request.cwd));
       return { agentId: request.agentId, turnId: requireString(existing.currentTurn.id, "turn id"), backend: this.backend };
     }
     const session = this.#launch({ cwd: request.cwd, model: request.model, env: request.env }, request.agentId);
@@ -178,6 +180,7 @@ export class CodexAdapter implements BackendAdapter {
       threadId: request.agentId,
       excludeTurns: true,
       ...(request.modelProvider === undefined ? {} : { modelProvider: request.modelProvider }),
+      ...threadPolicies(policies),
     });
     const threadId = requireString(get(resumed, "thread", "id"), "thread/resume response thread.id");
     if (threadId !== request.agentId) {
@@ -187,7 +190,8 @@ export class CodexAdapter implements BackendAdapter {
     session.threadId = threadId;
     this.#sessions.set(threadId, session);
     this.#launches.delete(session);
-    await this.#startTurn(session, request.prompt, request.timeoutMs, request.reasoningEffort);
+    this.#reportReviewer(session, resumed.approvalsReviewer);
+    await this.#startTurn(session, request.prompt, request.timeoutMs, request.reasoningEffort, turnPolicies(policies, request.cwd));
     return { agentId: threadId, turnId: requireString(session.currentTurn.id, "turn id"), backend: this.backend };
   }
 
@@ -410,19 +414,26 @@ export class CodexAdapter implements BackendAdapter {
     }
   }
 
-  async #startTurn(session: CodexSession, prompt: string, timeoutMs?: number, reasoningEffort?: string): Promise<void> {
+  async #startTurn(session: CodexSession, prompt: string, timeoutMs?: number, reasoningEffort?: string, overrides: Record<string, unknown> = {}): Promise<void> {
     if (!session.threadId) throw new CodexAdapterError("Cannot start a Codex turn before thread/start resolves");
     session.currentTurn = { terminal: false, interruptRequested: false, timedOut: false };
     delete session.lastUsage;
     delete session.turnUsageBase;
     delete session.turnUsageUnknown;
-    const started = await this.#request(session, "turn/start", {
-      threadId: session.threadId,
-      input: [{ type: "text", text: prompt }],
-      ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
-    });
-    const turnId = requireString(get(started, "turn", "id"), "turn/start response turn.id");
-    session.currentTurn.id = turnId;
+    const turn = session.currentTurn;
+    try {
+      const started = await this.#request(session, "turn/start", {
+        threadId: session.threadId,
+        input: [{ type: "text", text: prompt }],
+        ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+        ...overrides,
+      });
+      turn.id = requireString(get(started, "turn", "id"), "turn/start response turn.id");
+    } catch (error) {
+      turn.terminal = true;
+      throw error;
+    }
+    const turnId = turn.id;
     if (timeoutMs !== undefined) {
       session.currentTurn.timeout = setTimeout(() => {
         if (session.currentTurn.id !== turnId || session.currentTurn.terminal) return;
@@ -487,6 +498,19 @@ export class CodexAdapter implements BackendAdapter {
   #onServerRequest(session: CodexSession, method: string, id: unknown, params: Readonly<Record<string, unknown>>): void {
     const wireId = typeof id === "number" || typeof id === "string" ? id : undefined;
     if (wireId === undefined) return;
+    if (method === "item/permissions/requestApproval") {
+      this.#send(session, { id: wireId, result: { permissions: {}, scope: "turn" } });
+      if (session.threadId) {
+        this.#emit(session, "error", {
+          code: "CODEX_UNSUPPORTED_PERMISSION_REQUEST",
+          message: "Codex requested additional permissions. subagent-mcp denied the request because it does not support granting permission profiles.",
+          fatal: false,
+          persists: true,
+          details: { method },
+        });
+      }
+      return;
+    }
     if (!["item/commandExecution/requestApproval", "item/fileChange/requestApproval", "execCommandApproval", "applyPatchApproval"].includes(method)) {
       return; // unhandled server request kinds (e.g. requestUserInput) are out of scope for now
     }
@@ -516,6 +540,10 @@ export class CodexAdapter implements BackendAdapter {
 
   #onNotification(session: CodexSession, method: string, params: Readonly<Record<string, unknown>>): void {
     switch (method) {
+      case "thread/settings/updated": {
+        if (params.threadId === session.threadId) this.#reportReviewer(session, get(params, "threadSettings", "approvalsReviewer"));
+        return;
+      }
       case "item/started": {
         const item = isRecord(params.item) ? params.item : undefined;
         if (!item || typeof item.id !== "string") return;
@@ -594,6 +622,12 @@ export class CodexAdapter implements BackendAdapter {
       }
       default:
         return; // additive/unknown notifications are tolerated
+    }
+  }
+
+  #reportReviewer(session: CodexSession, reviewer: unknown): void {
+    if (session.threadId && isApprovalsReviewer(reviewer)) {
+      this.#emit(session, "thread.settings.updated", { threadId: session.threadId, approvalsReviewer: reviewer });
     }
   }
 
@@ -935,4 +969,55 @@ function boundedAppend(current: string, chunk: string, limit: number): string {
   if (Buffer.byteLength(combined) <= limit) return combined;
   const bytes = Buffer.from(combined);
   return `[stderr truncated]\n${bytes.subarray(Math.max(0, bytes.length - limit)).toString("utf8")}`;
+}
+
+const APPROVAL_POLICIES = new Set(["untrusted", "on-request", "never"]);
+const SANDBOX_MODES = {
+  workspaceWrite: "workspace-write",
+  dangerFullAccess: "danger-full-access",
+  readOnly: "read-only",
+} as const;
+
+type ApprovalsReviewer = NormalizedEventData["thread.settings.updated"]["approvalsReviewer"];
+type SandboxMode = keyof typeof SANDBOX_MODES;
+
+function isApprovalsReviewer(value: unknown): value is ApprovalsReviewer {
+  return value === "user" || value === "auto_review" || value === "guardian_subagent";
+}
+
+function isSandboxMode(value: string): value is SandboxMode {
+  return Object.hasOwn(SANDBOX_MODES, value);
+}
+
+function codexPolicies(env: Readonly<Record<string, string>> | undefined) {
+  const approvalPolicy = env?.SUBAGENT_CODEX_APPROVAL_POLICY;
+  const approvalsReviewer = env?.SUBAGENT_CODEX_APPROVALS_REVIEWER;
+  const sandbox = env?.SUBAGENT_CODEX_SANDBOX;
+  if (approvalPolicy !== undefined && !APPROVAL_POLICIES.has(approvalPolicy)) {
+    throw new CodexAdapterError(`Unknown SUBAGENT_CODEX_APPROVAL_POLICY ${approvalPolicy}`);
+  }
+  if (approvalsReviewer !== undefined && !isApprovalsReviewer(approvalsReviewer)) {
+    throw new CodexAdapterError(`Unknown SUBAGENT_CODEX_APPROVALS_REVIEWER ${approvalsReviewer}`);
+  }
+  if (sandbox !== undefined && !isSandboxMode(sandbox)) {
+    throw new CodexAdapterError(`Unknown SUBAGENT_CODEX_SANDBOX ${sandbox}`);
+  }
+  return { approvalPolicy, approvalsReviewer, sandbox };
+}
+
+function threadPolicies({ approvalPolicy, approvalsReviewer, sandbox }: ReturnType<typeof codexPolicies>) {
+  return {
+    approvalPolicy: approvalPolicy ?? "on-request",
+    approvalsReviewer,
+    sandbox: sandbox === undefined ? undefined : SANDBOX_MODES[sandbox],
+  };
+}
+
+function turnPolicies({ approvalPolicy, approvalsReviewer, sandbox }: ReturnType<typeof codexPolicies>, cwd: string) {
+  const sandboxPolicy = sandbox === "workspaceWrite"
+    ? { type: sandbox, networkAccess: false, writableRoots: [cwd], excludeTmpdirEnvVar: false, excludeSlashTmp: false }
+    : sandbox === "readOnly" ? { type: sandbox, networkAccess: false }
+    : sandbox === "dangerFullAccess" ? { type: sandbox }
+    : undefined;
+  return { approvalPolicy, approvalsReviewer, sandboxPolicy };
 }
