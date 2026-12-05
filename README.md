@@ -351,10 +351,23 @@ against the repository, tests, and the operator's actual request.
   and `networkAccess: false` did not block a live HTTPS request — neither ever produced an
   `item/*/requestApproval` callback. This looks like a Linux sandbox (Landlock/seccomp) that
   silently degrades to no enforcement when unavailable (e.g. in a container), rather than
-  failing closed. The adapter still implements the full approval-request/response protocol
-  correctly, and will work as intended on a host where Codex's own sandbox actually enforces —
-  but until you've confirmed that on your target host, treat the Codex backend as running with
+  failing closed. The adapter forwards command and file approval requests that Codex sends.
+  Until you've confirmed sandbox enforcement on your target host, treat the Codex backend as running with
   effectively full execution trust, not as sandboxed. Verify this on your own host rather than assuming it.
+- **Codex approvals**: To opt an agent into Codex's **Approve for me**, add this to its frontmatter.
+
+  ```yaml
+  env:
+    SUBAGENT_CODEX_APPROVALS_REVIEWER: auto_review
+    SUBAGENT_CODEX_SANDBOX: workspaceWrite
+  ```
+
+  `SUBAGENT_CODEX_APPROVALS_REVIEWER: user` selects manual review. Omit it to inherit Codex's
+  reviewer. `SUBAGENT_CODEX_APPROVAL_POLICY` defaults to `on-request` on thread start and cold
+  resume and also accepts `untrusted` and `never`. If omitted, the sandbox is inherited from
+  Codex. Check `thread.settings.updated` in `get_agent_events` for the effective reviewer
+  reported by Codex. Approval callbacks that reach the bridge still use the agent's approval
+  rules. Requests for additional permission profiles are declined and reported in the event log.
 - **OpenCode**: drives one shared `opencode serve --pure` process (verified against
   `opencode 1.17.6`), with each agent as a `directory`-scoped session on that one server. This
   adapter is **polling-only by design** — no SSE — per the brief's own guidance that `GET
