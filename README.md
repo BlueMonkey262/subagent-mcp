@@ -809,3 +809,11 @@ For additional variables set a comma-separated list in the host environment, for
 and endpoint references. Restart after changes. The shared OpenCode server uses host settings.
 Treat explicit agent environment overrides as trusted configuration. Environment filtering
 does not restrict access to files under HOME.
+
+### Result size
+
+`get_agent_result` returns the current result or the requested `turn` at the top level,
+with one copy of the answer. Validated JSON takes precedence over text. Set `raw: true`
+for the text representation or `full_history: true` for complete paginated turns.
+The default `turns` array contains metadata. Clients using `selected_result` should
+read the top-level fields instead.

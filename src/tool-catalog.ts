@@ -166,9 +166,9 @@ export const TOOL_CATALOG: readonly ToolDefinition[] = [
   },
   {
     name: "get_agent_result",
-    description: 'Retrieve persisted results and paginated turn history after reconnect or resume',
-    inputSchema: { agent: z.string(), turn: z.number().int().positive().optional(), offset: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(100).optional() },
-    format: "pretty",
+    description: 'Retrieve one result (latest by default) and paginated turn metadata. Set raw for text or full_history for complete turns.',
+    inputSchema: { agent: z.string(), raw: z.boolean().optional(), full_history: z.boolean().optional(), turn: z.number().int().positive().optional(), offset: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(100).optional() },
+    format: "compact",
   },
   {
     name: "get_dashboard",

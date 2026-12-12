@@ -49,7 +49,7 @@ test("a fatal error followed by turn.completed records the turn once, with its u
   adapter.emit(id, "error", { code: "CODEX_TURN_TIMEOUT", message: "turn exceeded", fatal: true });
   await waitUntil(() => supervisor.listAgents().some((agent) => agent["agent_id"] === id && agent["state"] === "failed"));
   adapter.emit(id, "turn.completed", { turnId: "t1", status: "failed", finalText: "partial", usage: { inputTokens: 520, outputTokens: 25, cachedInputTokens: 0, uncachedInputTokens: 520, costUsd: 0 } });
-  const turnsOf = () => (supervisor.getAgentResult(id) as Record<string, unknown>)["turns"] as Record<string, unknown>[];
+  const turnsOf = () => (supervisor.getAgentResult(id, undefined, 0, 25, { fullHistory: true }) as Record<string, unknown>)["turns"] as Record<string, unknown>[];
   await waitUntil(() => turnsOf().some((turn) => turn["turn_id"] === "t1"));
 
   const turns = turnsOf();
@@ -212,7 +212,7 @@ test("restore collapses a turn recorded twice by older builds, keeping the last 
     next.restore(snapshot as never);
     next.enablePersistence(join(root, "sessions.json"));
     await next.recoverResults();
-    const turns = (next.getAgentResult(id) as Record<string, unknown>)["turns"] as Record<string, unknown>[];
+    const turns = (next.getAgentResult(id, undefined, 0, 25, { fullHistory: true }) as Record<string, unknown>)["turns"] as Record<string, unknown>[];
     assert.equal(turns.length, 1);
     assert.equal(turns[0]?.["status"], "completed");
     const usage = next.listAgents().find((agent) => agent["agent_id"] === id)?.["cumulative_usage"] as Record<string, unknown>;
@@ -311,7 +311,7 @@ test("a late turn.completed for an earlier turn neither fails the resumed agent 
   adapter.emit(id, "turn.completed", { turnId: `${id}-turn-1`, status: "failed", finalText: "old", usage: { inputTokens: 7, outputTokens: 1 } });
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal(state(), "running", "the resumed turn is still running");
-  const turns = (supervisor.getAgentResult(id) as Record<string, unknown>)["turns"] as Record<string, unknown>[];
+  const turns = (supervisor.getAgentResult(id, undefined, 0, 25, { fullHistory: true }) as Record<string, unknown>)["turns"] as Record<string, unknown>[];
   const first = turns.find((turn) => turn["turn_id"] === `${id}-turn-1`);
   assert.equal(first?.["turn"], 1, "the late completion is recorded against turn 1");
   assert.equal(turns.filter((turn) => turn["turn"] === 1).length, 1);

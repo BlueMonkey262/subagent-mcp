@@ -795,13 +795,24 @@ export class Supervisor {
       agents: agents.map(agent => this.#pending.has(agent) && !this.#pending.get(agent)!.result?.agent_id ? this.#pending.get(agent) : this.#cappedResult(this.#requireRecord(agent), maxResultChars)) };
   }
 
-  getAgentResult(agent: string, turn?: number, offset = 0, limit = 25): Record<string, unknown> | PendingTask {
+  getAgentResult(agent: string, turn?: number, offset = 0, limit = 25,
+    options: { raw?: boolean; fullHistory?: boolean } = {}): Record<string, unknown> | PendingTask {
     const pending = this.#pending.get(agent);
-    if (pending) return pending.result?.agent_id ? this.getAgentResult(String(pending.result.agent_id), turn, offset, limit) : pending;
+    if (pending) return pending.result?.agent_id
+      ? this.getAgentResult(String(pending.result.agent_id), turn, offset, limit, options) : pending;
     const record = this.#requireRecord(agent);
-    return { ...this.#result(record), turns: record.meta.history.slice(offset, offset + limit),
-      selected_result: turn === undefined ? record.meta.history.at(-1) : record.meta.history.find(item => item.turn === turn),
-      next_offset: offset + limit < record.meta.history.length ? offset + limit : null };
+    const page = record.meta.history.slice(offset, offset + limit);
+    const current = this.#result(record);
+    const selected = turn === undefined ? current : record.meta.history.find(item => item.turn === turn);
+    if (!selected) throw new SupervisorError(`No result for turn ${turn}`);
+    const payload = { ...selected };
+    if (options.raw) delete payload.structured_result;
+    else if (payload.structured_result !== undefined) delete payload.result;
+    return {
+      ...payload,
+      turns: options.fullHistory ? page : page.map(({ result, structured_result, validation_errors, error, ...meta }) => meta),
+      next_offset: offset + limit < record.meta.history.length ? offset + limit : null,
+    };
   }
 
   /** The agent's worktree changes against the commit it started from (see diffWorktree). */
@@ -2120,6 +2131,10 @@ export class Supervisor {
     if (structured !== undefined && structured.length > cap * 4) {
       result = { ...result, structured_result: null, structured_result_truncated: true, structured_result_chars: structured.length,
         result_hint: "Use get_agent_result to retrieve the full result." };
+    }
+    if (structured !== undefined && !result.structured_result_truncated) {
+      const { result: raw, ...parsed } = result;
+      return parsed;
     }
     if (typeof result.result !== "string") return result;
     const truncated = truncateText(result.result, cap);

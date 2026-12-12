@@ -236,3 +236,18 @@ test('a refused backend resume preserves the last accepted turn', async () => {
   await assert.rejects(supervisor.sendMessage({ agent, prompt: 'again' }), /refused/);
   assert.deepEqual(supervisor.getAgentResult(agent), before);
 });
+
+test('structured payloads appear once by default and raw history remains available', async () => {
+  const { supervisor, adapter } = fixture();
+  const id = String((await supervisor.spawnAgent({ ...spawn, result_schema: { type: 'object' } })).agent_id);
+  const blob = 'z'.repeat(10_000);
+  const finalText = JSON.stringify({ blob });
+  adapter.emit(id, 'turn.completed', { turnId: 'first', status: 'completed', finalText });
+  await supervisor.waitForAgents([id]);
+  const wire = JSON.stringify(supervisor.getAgentResult(id));
+  assert.equal(wire.split(blob).length, 2);
+  assert.ok(wire.length < 12_000);
+  const raw = supervisor.getAgentResult(id, 1, 0, 25, { raw: true, fullHistory: true }) as any;
+  assert.equal(raw.result, finalText);
+  assert.equal(raw.turns[0].result, finalText);
+});

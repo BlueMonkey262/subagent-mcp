@@ -892,7 +892,7 @@ test("caps tool responses without truncating the persisted result", async () => 
 
   const full = supervisor.getAgentResult(agentId) as Record<string, unknown>;
   assert.equal(full["result"], long);
-  assert.equal((full["selected_result"] as Record<string, unknown>)["result"], long);
+  assert.equal(full["selected_result"], undefined);
 
   complete();
   const resumed = await supervisor.sendMessage({ agent: agentId, prompt: "again", max_result_chars: 5 });
