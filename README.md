@@ -9,7 +9,7 @@ against their installed CLIs (Vibe's contract: [`docs/protocol/vibe.md`](docs/pr
 
 `<state>` means `$XDG_STATE_HOME/subagent-mcp/projects/<key>` (default state home `~/.local/state`).
 The key is the first 32 hex digits of SHA-256 of the canonical project path.
-Run `subagent-mcp state-path` from the project to locate it. Finish active work before upgrading.
+Run `subagent-mcp state-path` from the project to locate it. For rolling upgrades, see [Updating subagent-mcp](UPDATING.md).
 Old checkout-local sessions and schedules are intentionally left untouched and never imported.
 Review and reschedule any outstanding jobs. Invalid private snapshots stop startup for inspection.
 
@@ -27,7 +27,9 @@ approval pings wake the originating Codex session; see [Codex background complet
 Run `subagent-mcp companion` in another terminal for a command-driven view of the shared host.
 Type `help` there for commands to inspect agents, send messages, resolve approvals, stop agents,
 and inspect or clean up worktrees. Use `watch` for a refreshed view; press Enter to return to the
-command prompt. The companion asks before stop and cleanup operations.
+command prompt. The companion asks before stop and cleanup operations. Use `host` to inspect
+the active build and draining workers. `upgrade BUILD` activates a build prepared by the operator,
+and `rollback` switches new work back to the previous build.
 
 For a compact live bar beside Codex, run `subagent-mcp bar` in a one-line terminal pane.
 For example, inside tmux run `tmux split-window -v -l 1 -c '#{pane_current_path}' 'subagent-mcp bar'`.

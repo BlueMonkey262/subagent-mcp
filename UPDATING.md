@@ -1,41 +1,30 @@
 # Updating subagent-mcp
 
-The procedure Claude follows when the panel's `u` key submits its update prompt, or when someone asks
-Claude to "update subagent-mcp". A person can follow it by hand too. `<repo>` is the install checkout
-(the directory `bin/subagent-mcp` is linked from).
+Use this procedure from the project that owns the host. `<repo>` is the trusted install checkout
+that provides `bin/subagent-mcp`. Check the installed coordinator with `subagent-mcp host status`
+or the MCP tool `host_status`.
 
-Two rules hold throughout:
+## 1. Review the release
 
-- **Never rebuild `<repo>` while a session is using it.** A rebuild mid-session has dropped the host
-  connection before. All building and testing happens in a separate worktree first; the swap is last.
-- **Nothing is discarded.** Never run
-  `git reset --hard`, `git checkout -- .` or `git clean` here. Nothing updates without the person's yes.
+Read the release notes, check which configuration files changed, and review any overlap with edits
+in the install checkout. Keep local edits and untracked files. If you use the panel's update
+command, review and approve the candidate before activating it.
 
-## 1. Preflight
+## 2. Build and test in a separate checkout
 
-1. Call `list_models` for update status or read `update.json` in the directory printed by `subagent-mcp state-path`.
-   Note `latest` and the running version in `<repo>/package.json`. If `latest` is not newer, stop.
-2. Read the release notes: `https://github.com/BlueMonkey262/subagent-mcp/releases/tag/v<latest>`.
-   Show the person the version change and the notes.
-3. `git -C <repo> status --short`. Local edits are normal (for example `.subagents/models.yaml`), so they are
-   not a blocker by themselves. Find the overlap with the release:
-   `git -C <repo> diff --name-only HEAD v<latest>` against the modified tracked files. No overlap: the
-   checkout in step 4 carries the edits over untouched. An overlap (the release changes a file the person
-   edited): stop, show both diffs, and ask how to merge; never overwrite the person's version. Untracked
-   files are left alone.
-4. `list_agents`. If agents are running, say so: the restart in step 4 ends them. Offer to wait.
-
-## 2. Build and test in a worktree
+Build the release from a trusted checkout of the code. Run its tests with a fresh, temporary
+`XDG_STATE_HOME`.
 
 ```sh
-git -C <repo> fetch --tags origin
-git -C <repo> worktree add ../subagent-mcp-update v<latest>
-cd ../subagent-mcp-update
-npm ci && npm run build && npm test
+cd <trusted-release-checkout>
+npm ci --ignore-scripts
+npm run build
+XDG_STATE_HOME="$(mktemp -d)" npm test
 ```
 
-Report the result. On any failure, stop: the live install is untouched. Remove the worktree with
-`git -C <repo> worktree remove ../subagent-mcp-update` when done or abandoned.
+Use Node.js 22.13+ on the 22.x line, or 23.4+. The host requires the built-in `node:sqlite`
+module, which is enabled by default on these versions. A dependency install that uses links to
+an external checkout must be replaced by a self-contained install before staging.
 
 ## 3. Migration notes
 
@@ -63,25 +52,73 @@ Releases that change `models.yaml` or agent-config semantics must add a dated no
   copies the template into place without the `.example` suffix before launching `agy` when the real file
   is missing, and never overwrites an existing file; no manual copy is needed.
 
-## 4. Swap (the one step that touches the live install)
+## 4. Prepare and activate
 
-Only after step 2 passed and the person confirmed. Claude runs this itself, last. On a branch (normally
-`main`), move the branch forward to the release; never leave the install on a detached HEAD:
+Run these from your **project directory** with its usual `XDG_STATE_HOME`. Preparation copies
+the compiled worker, its installed dependencies, and its bundled runtime templates into the
+project's private state. It prints a SHA-256 build ID and leaves the running host alone.
 
 ```sh
-git -C <repo> merge --ff-only v<latest>   # on a branch; carries the person's local edits along
-cd <repo> && npm ci && npm run build
+subagent-mcp host prepare <trusted-release-checkout>
+subagent-mcp host upgrade <build-id>
+subagent-mcp host status
 ```
 
-If the merge refuses (the branch has commits of its own, or edits clash), stop and ask. Only when
-`<repo>` is already on a detached HEAD at a tag, use `git -C <repo> checkout v<latest>`.
+`host prepare` with no path uses the checkout that provided the command. Prepare only builds
+you trust to execute under your account. Preparation is a local operator command. The MCP owner
+tool `upgrade_host` accepts only a prepared build ID, never a checkout path or a build command.
+It does not download, build, or install code. A reconnect to a rolling host keeps its selected build.
 
-Then call `restart_host` so the session picks up the new code. If the connection drops anyway, say so;
-`/mcp` reconnects. If a step fails after the merge, go back with `git -C <repo> reset --keep <previous
-commit>` (never `--hard`) and rebuild.
+The coordinator verifies the sealed build, starts a worker, checks readiness and compatibility
+with the project's durable records, and then commits the active generation. Existing MCP
+connections stay up. New spawns and ensembles use the new build. Old turns, approvals, child
+delegation, and previously scheduled work keep their original owner. The dashboard and companion
+show the active build and draining generations. `subagent-mcp events --follow` follows the turn
+logs across the switch.
 
-## 5. After restart
+If a candidate fails readiness, the active generation keeps serving. To switch future work back
+to the previous build, use `subagent-mcp host rollback` or `upgrade_host { rollback: true }`.
+Work started since the upgrade drains on its own generation. A rollback must pass the same
+durable-state compatibility check.
 
-- `list_models` should answer and report the new version.
-- Run `/subagent-mcp`, then `i`, to review roster changes the release made.
-- Remove the update worktree from step 2.
+### First upgrade from a standalone host
+
+An authenticated standalone host can finish its work on the existing connection. Once its active
+turns and approval requests settle, use `restart_host` from the updated MCP front end to start the
+coordinator. A reconnect can also replace an older idle standalone host with no other clients.
+For protocol 2, use its original client to let work settle and stop the old host, then reconnect
+the updated front end. The coordinator refuses to take over a listening unauthenticated socket.
+It reads the supported snapshot format only from the private state directory reported by
+`subagent-mcp state-path`. Checkout-local sessions and schedules are left untouched. Review and
+reschedule any jobs that were stored there.
+
+On a rolling host, `restart_host` restarts the coordinator and workers on their selected builds.
+It refuses while turns, approvals, or slot waiters are active. Queued schedules persist. Use a
+normal install update and an idle restart to change the coordinator code itself.
+
+### Drain and recovery
+
+- A draining worker exits after its live agents, ensembles, and scheduled work settle. A job
+  scheduled far ahead can keep that worker around until it runs or is cancelled. Undelivered
+  Codex alerts can also keep the worker around while it retries. Slot and pool
+  limits, usage, routing history, and agent names are shared across workers. An identical ensemble
+  request still returns the running ensemble unless `allow_duplicate` is set.
+- Finished records stay in their durable shard. A result, worktree action, or resume can reopen
+  that shard using the current build. The router records the reopened shard and its worker build
+  before recovery begins, so a restart loads its current records and pending notifications.
+  Successful clean drains preserve the retained event
+  checkpoint. Backend sessions still need to support cold resume. Session-only approval grants
+  expire with their worker, and a changed Claude permission mode requires a new agent.
+- Each scheduled job has one owning shard, and the worker persists a launch claim before starting
+  it. After a hard crash with an ambiguous launch, the task reports the uncertainty and is not
+  replayed. Legacy tasks saved as `starting` without a linked agent are treated as ambiguous, too.
+  No generic backend can guarantee exactly-once external side effects across a crash.
+- The coordinator keeps the active and previous rollback builds and any builds with live owners.
+  Retired artifacts that are no longer referenced can be pruned. Persistent history remains.
+  Older commands that read only the base result log need the updated CLI to see every shard.
+- The rolling protocol and durable format are versioned. A release that cannot read the current
+  format requires an offline migration. Older front ends must reconnect with updated code to
+  restart the coordinator. Never point a standalone pre-router installation at
+  state already used by a rolling host. A hard coordinator shutdown can interrupt work, just as
+  shutting down the original host could. Completion notifications are retryable and can be
+  redelivered after a transport failure or process crash.

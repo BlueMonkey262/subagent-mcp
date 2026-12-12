@@ -63,6 +63,15 @@ function display(result) {
   }
   if (Array.isArray(result.approvals)) for (const approval of result.approvals) console.log(`  Approval ${approval.request_id}: ${approval.name ?? approval.agent_id} ${approval.tool_name ?? ''} ${approval.command ?? ''} ${approval.reason ?? ''}`);
   if (result.update_available) console.log(`Update available: ${result.update_available === true ? 'see update' : result.update_available}`);
+  if (result.host?.active_build) {
+    const draining = (result.host.generations ?? []).filter(generation => generation.state === 'draining').length;
+    const staging = result.host.staging_build ? ` | staging ${result.host.staging_build.slice(0, 12)}` : '';
+    console.log(`Host ${result.host.active_build.slice(0, 12)} | ${draining} draining${staging}`);
+    if (result.host.last_upgrade_error) console.log(`Upgrade failed: ${result.host.last_upgrade_error}`);
+    for (const generation of result.host.generations ?? []) {
+      if (generation.error) console.log(`Generation ${generation.id}: ${generation.error}`);
+    }
+  }
   if (host.warning()) console.log(`Host: ${host.warning()}`);
 }
 console.log('subagent-mcp companion. Type help for commands.');
@@ -72,7 +81,7 @@ try {
     const [cmd, arg, ...rest] = line.split(/\s+/);
     if (cmd === 'quit' || cmd === 'q') break;
     if (!cmd) continue;
-    if (cmd === 'help') { console.log('list | older | select AGENT | j/k | watch | show AGENT | digest AGENT | diff AGENT | message AGENT TEXT | stop AGENT | stop-all | cleanup AGENT | approve REQUEST allow|allow_for_session|deny | backend NAME | ensembles | setup | update | quit'); continue; }
+    if (cmd === 'help') { console.log('list | older | select AGENT | j/k | watch | show AGENT | digest AGENT | diff AGENT | message AGENT TEXT | stop AGENT | stop-all | cleanup AGENT | approve REQUEST allow|allow_for_session|deny | backend NAME | ensembles | host | upgrade BUILD | rollback | setup | update | quit'); continue; }
     if (cmd === 'older') { showOlder = !showOlder; try { display(await dashboard()); } catch (error) { console.error(error.message); } continue; }
     if (cmd === 'select' && arg) { selected = arg; try { console.log(JSON.stringify(await host.call('get_agent_events', { agent: selected, summary: true }, 10000), null, 2)); } catch (error) { console.error(error.message); } continue; }
     if (cmd === 'j' || cmd === 'k') {
@@ -153,6 +162,9 @@ try {
     let method, input = {};
     if (cmd === 'list') method = 'get_dashboard';
     else if (cmd === 'ensembles') method = 'get_dashboard';
+    else if (cmd === 'host') method = 'host_status';
+    else if (cmd === 'upgrade' && arg) { method = 'upgrade_host'; input = { build: arg }; }
+    else if (cmd === 'rollback') { method = 'upgrade_host'; input = { rollback: true }; }
     else if (cmd === 'show' && arg) { method = 'get_agent_result'; input = { agent: arg }; }
     else if (cmd === 'digest' && arg) { method = 'get_agent_events'; input = { agent: arg, summary: true }; }
     else if (cmd === 'diff' && arg) { method = 'get_agent_diff'; input = { agent: arg }; }
@@ -163,7 +175,7 @@ try {
     } else if (cmd === 'approve' && arg && ['allow', 'allow_for_session', 'deny'].includes(rest[0])) { method = 'resolve_approval'; input = { request_id: arg, decision: rest[0] }; }
     else { console.log('Unknown or incomplete command; type help.'); continue; }
     try {
-      const result = method === 'get_dashboard' ? await dashboard() : await host.call(method, input, 10000);
+      const result = method === 'get_dashboard' ? await dashboard() : await host.call(method, input, method === 'upgrade_host' ? 0 : 10000);
       if (method === 'get_dashboard') display(result);
       else if (cmd === 'diff' && typeof result.patch === 'string' && stdout.isTTY) {
         const files = result.patch.split(/(?=^diff --git )/m).filter(Boolean);

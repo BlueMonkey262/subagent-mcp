@@ -346,6 +346,7 @@ export function desktopPane(el: El, v: DesktopView) {
   return (
     <Box flexDirection="column" gap="lg" padding="sm">
       {header}
+      {state.host && <Text size="footnote" dimColor>{`Host ${state.host.build}${state.host.draining ? ` · ${state.host.draining} draining` : ''}${state.host.staging ? ' · staging' : ''}`}</Text>}
       {state.message !== '' && (
         <Box paddingX="sm" paddingY="xs" borderStyle="round" borderColor={CLEAR} backgroundColor={problem ? tint(HEX['error'] ?? '#E5534B', '14') : SURFACE}>
           <Text size="footnote" wrap="wrap" {...(problem ? { color: 'error' } : { dimColor: true })}>{state.message}</Text>

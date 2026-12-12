@@ -266,6 +266,7 @@ export const registerPanel = (on: On) => {
     const refresh = async () => {
       try {
         let latest: string | null = null
+        let host: PanelState['host'] = null
         let rows: Record<string, unknown>[] | undefined
         let ensembles: PanelEnsemble[] = []
         if (!dashboard && Date.now() >= retryAt) dashboard = true
@@ -274,6 +275,15 @@ export const registerPanel = (on: On) => {
             // One read for agents, approvals and ensembles.
             const board = await callTool($, 'get_dashboard', { recent: 25 })
             latest = typeof board['latest'] === 'string' ? board['latest'] : null
+            const status = board['host'] as Record<string, unknown> | undefined
+            if (typeof status?.['active_build'] === 'string') {
+              const generations = Array.isArray(status['generations']) ? status['generations'] : []
+              host = {
+                build: status['active_build'].slice(0, 12),
+                draining: generations.filter(generation => generation?.state === 'draining').length,
+                staging: typeof status['staging_build'] === 'string',
+              }
+            }
             if (Array.isArray(board['agents'])) {
               rows = board['agents'] as Record<string, unknown>[]
               ensembles = ((board['ensembles'] as Record<string, unknown>[] | undefined) ?? []).map(toEnsemble)
@@ -313,6 +323,7 @@ export const registerPanel = (on: On) => {
           detail,
           detailFor: selected,
           updateAvailable: latest,
+          host,
           message: s.message.startsWith('Connecting') || s.message.startsWith('subagent-mcp is not') ? '' : s.message,
           at: Date.now(),
         }))
@@ -459,7 +470,7 @@ export const registerPanel = (on: On) => {
         c.kind === 'stop' ? `Stop ${c.agent}?`
         : c.kind === 'stopAll' ? `Stop ${c.names.length} running agent(s): ${c.names.join(', ')}?`
         : c.kind === 'cleanup' ? `Remove ${c.agent}'s worktree? Its branch is kept, but uncommitted changes in it are lost.`
-        : `Update to ${c.latest}? Claude will build it in a worktree, test it, then swap the live install and restart the host.`
+        : `Update to ${c.latest}? Claude will build it in a worktree, test it, then prepare the build and switch new work to it.`
       const yes = async () => {
         if (c.kind === 'stop') return run(`Stop ${c.agent}`, 'stop_agent', { agent: c.agent })
         if (c.kind === 'stopAll') return run('Stop all', 'stop_agents', { agents: c.names })
@@ -738,6 +749,7 @@ export const registerPanel = (on: On) => {
             </Button>
           )}
         </Box>
+        {state.host && <Text dimColor>{`Host ${state.host.build}${state.host.draining ? ` · ${state.host.draining} draining` : ''}${state.host.staging ? ' · staging' : ''}`}</Text>}
         {state.message !== '' && (
           <Text color={problem ? 'error' : undefined} dimColor={!problem} wrap="wrap">{state.message}</Text>
         )}

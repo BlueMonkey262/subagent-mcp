@@ -4,7 +4,7 @@
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 
-import { readResults, resultsLogPath, summarizeEntry, waitForAgentsCommand, WAIT_EXIT } from "../dist/src/watch.js";
+import { readProjectResults, summarizeEntry, waitForAgentsCommand, WAIT_EXIT } from "../dist/src/watch.js";
 
 const usage = `subagent-mcp wait <agent...> [--any] [--timeout SECONDS] [--max-result-chars N] [--cwd DIR]
 subagent-mcp events [--follow] [--all | --since ISO-TIME] [--full] [--max-result-chars N] [--cwd DIR]
@@ -12,7 +12,7 @@ subagent-mcp events [--follow] [--all | --since ISO-TIME] [--full] [--max-result
 wait     block until the agents settle (or one needs approval), then print one JSON line per agent.
          Exit codes: 0 completed, 2 failed or interrupted, 3 needs approval, 124 --timeout reached,
          1 error. Agents are names or ids, as in wait_for_agents.
-events   print one JSON line per settled turn from <state>/sessions.json.results.jsonl.
+events   print one JSON line per settled turn from the project’s durable turn logs.
          With --follow, keep printing as turns settle (starting from now unless --all or --since).
          --full prints the log entries unchanged.
 `;
@@ -75,7 +75,7 @@ if (command === "wait") {
   if (since !== undefined && Number.isNaN(since)) fail("--since must be an ISO time");
   const controller = new AbortController();
   for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => controller.abort());
-  const entries = readResults(resultsLogPath(cwd), {
+  const entries = readProjectResults(cwd, {
     fromStart: !values.follow || values.all === true || since !== undefined,
     follow: values.follow === true,
     signal: controller.signal,

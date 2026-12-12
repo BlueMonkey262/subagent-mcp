@@ -27,7 +27,7 @@ configured backend and model.
 
 ## Prerequisites
 
-- Node.js 22 or newer
+- Node.js 22.13+ on the 22.x line, or 23.4+. The host uses the built-in `node:sqlite` module, which is enabled by default on these versions.
 - [Claude Code](https://claude.com/claude-code) (`claude` on your PATH)
 - Python 3 (only for the optional status line)
 - Optional backends, install only the ones you want: Codex (`codex`), OpenCode (`opencode`),
