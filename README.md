@@ -86,7 +86,7 @@ Two separate routes, booked separately in usage:
   (`--max-tokens`, `--max-price`); the price cap uses Vibe's own price table, so treat it as
   approximate, not as a billing guarantee.
 - **Mistral API** (pay-as-you-go, through OpenCode): connect Mistral in OpenCode (`/connect`,
-  choose Mistral, or set `MISTRAL_API_KEY`), list what you can run with `opencode models mistral`,
+  choose Mistral, or set both `MISTRAL_API_KEY` and `SUBAGENT_MCP_PASS_OPENCODE=MISTRAL_API_KEY` in the host environment), list what you can run with `opencode models mistral`,
   and add the ids you want under `opencode` in `models.yaml` as `mistral/<model-id>`. Spawn them with
   an OpenCode agent config (`opencode-general`). `list_models` with `backend: opencode` shows each
   model's context, output limit, price, `provider` and, for Mistral, `billing_channel: api`. Usage
@@ -639,7 +639,7 @@ the outcome. See `src/channel.ts`.
   enabled by an admin.
 - Workspace writes follow the configured default unless explicitly allowed. Sensitive operations
   seen by the bridge still require review even with broad grants. Session approvals apply only to
-  identical requests on one agent. The bridge sends one-time approval to the backend.
+  identical operations on one agent. Codex file changes and unidentified commands remain one-shot. The bridge sends one-time approval to the backend.
   Review existing Claude configs for broad shell grants and use manual mode for approval mediation.
   Native tools that never ask the bridge remain subject to backend policy.
 
@@ -767,7 +767,9 @@ Spawn options:
   (including install scripts), then add the reported SHA-256 digest to the comma-separated
   `SUBAGENT_MCP_TRUSTED_SETUP` host environment and restart. Trust covers only that repository,
   commit or snapshot, and exact ordered commands. Setup receives PATH, HOME, TMPDIR and LANG.
-  It runs as your user outside backend sandboxing.
+  This protects the setup commands only. Git creates and checks out the worktree first.
+  The digest uses the common Git directory so linked worktrees share trust at the same revision.
+  Setup runs as your user outside backend sandboxing.
   No source-tree symlinks or automatic merges are created.
 - `permission` can narrow a Claude config's allow rules, add deny rules, and
   tighten the default to `escalate` or `deny`. Its mode must be `manual` when
@@ -820,8 +822,8 @@ read the top-level fields instead.
 
 Scheduled dependencies share a 12,000-character budget, configurable with
 `dependency_max_chars` (512–100,000). Use `dependency_fields` to select structured fields.
-Truncated entries include source references. When even references cannot fit, the prompt
-reports how many results were omitted.
+References take priority over long bodies. When even references cannot fit, the prompt
+reports the prerequisite count and includes as many complete references as will fit.
 
 ### Host access
 

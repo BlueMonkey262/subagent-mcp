@@ -122,11 +122,11 @@ test('spawn rechecks model policy after worktree setup and cleans up on refusal'
   const old = process.env.SUBAGENT_MCP_TRUSTED_SETUP;
   t.after(() => { if (old === undefined) delete process.env.SUBAGENT_MCP_TRUSTED_SETUP; else process.env.SUBAGENT_MCP_TRUSTED_SETUP = old; });
   const git = async (ref: string) => (await exec('git', ['rev-parse', ref], { cwd: repository })).stdout.trim();
-  const root = await git('--show-toplevel');
+  const root = (await exec('git', ['rev-parse','--path-format=absolute','--git-common-dir'], { cwd: repository })).stdout.trim();
   const base = await git('HEAD');
   process.env.SUBAGENT_MCP_TRUSTED_SETUP = setupDigest(root, base, ["different"]);
   await assert.rejects(supervisor.spawnAgent({ ...spawn, isolation: 'worktree' }), /operator review/);
-  process.env.SUBAGENT_MCP_TRUSTED_SETUP = setupDigest(root, base, commands);
+  process.env.SUBAGENT_MCP_TRUSTED_SETUP = "other, " + setupDigest(root, base, commands);
   const spawning = supervisor.spawnAgent({ ...spawn, isolation: 'worktree' })
     .then(() => undefined, (error: unknown) => error);
   const deadline = Date.now() + 2_000;
