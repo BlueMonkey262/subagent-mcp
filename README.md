@@ -763,7 +763,11 @@ Spawn options:
   filesystem confinement. The branch and path are returned and retained for
   review and resume. `cleanup_worktree` removes only inactive, clean worktrees,
   retaining their branches; cleaned agents cannot resume. Optional config
-  `worktreeSetup: ["npm ci"]` runs configured commands in each new worktree.
+  `worktreeSetup: ["npm ci"]` requires operator trust. Review the commands and the checkout
+  (including install scripts), then add the reported SHA-256 digest to the comma-separated
+  `SUBAGENT_MCP_TRUSTED_SETUP` host environment and restart. Trust covers only that repository,
+  commit or snapshot, and exact ordered commands. Setup receives PATH, HOME, TMPDIR and LANG.
+  It runs as your user outside backend sandboxing.
   No source-tree symlinks or automatic merges are created.
 - `permission` can narrow a Claude config's allow rules, add deny rules, and
   tighten the default to `escalate` or `deny`. Its mode must be `manual` when

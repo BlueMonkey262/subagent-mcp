@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { dirname, join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import { access, copyFile, lstat, mkdir, readlink, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { Ajv } from 'ajv';
@@ -58,8 +58,19 @@ export function intersectPermission(base: PermissionConfig, saved?: PermissionCo
     default: rank[base.default] >= rank[saved.default] ? base.default : saved.default, mode: 'manual' };
 }
 
+export function setupDigest(repository: string, commit: string, commands: readonly string[]): string {
+  return createHash("sha256").update(JSON.stringify([repository, commit, commands])).digest("hex");
+}
+
 export async function setupWorktree(tree: Worktree, commands: readonly string[]): Promise<void> {
-  for (const command of commands) await exec('/bin/sh', ['-c', command], { cwd: tree.path, timeout: 300_000, maxBuffer: 1024 * 1024 });
+  if (!commands.length) return;
+  const digest = setupDigest(tree.repository, tree.snapshot_commit ?? tree.base_commit, commands);
+  if (!process.env.SUBAGENT_MCP_TRUSTED_SETUP?.split(",").includes(digest)) {
+    throw new Error("Worktree setup requires operator review of the checkout and commands. " +
+      "After review, add this digest to SUBAGENT_MCP_TRUSTED_SETUP in the host environment: " + digest);
+  }
+  const env = { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR, LANG: process.env.LANG };
+  for (const command of commands) await exec('/bin/sh', ['-c', command], { cwd: tree.path, env, timeout: 300_000, maxBuffer: 1024 * 1024 });
 }
 
 /** A commit holding the working tree as it is now (tracked changes and non-ignored new files), on top of HEAD. */

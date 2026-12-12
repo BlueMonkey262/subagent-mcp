@@ -1,3 +1,4 @@
+import { setupDigest } from "../src/execution.js";
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { access, mkdtemp, readFile, writeFile } from 'node:fs/promises';
@@ -97,7 +98,7 @@ test('managed worktrees retain branches and refuse dirty cleanup', async () => {
   assert.equal((await exec('git', ['branch','--list',failed.branch], { cwd: repository })).stdout.trim(), '');
 });
 
-test('spawn rechecks model policy after worktree setup and cleans up on refusal', async () => {
+test('spawn rechecks model policy after worktree setup and cleans up on refusal', async (t) => {
   const repository = await mkdtemp(join(tmpdir(), 'worktree-policy-'));
   await exec('git', ['init', repository]);
   await exec('git', ['-c','user.name=Test','-c','user.email=test@example.com','commit','--allow-empty','-m','initial'], { cwd: repository });
@@ -115,6 +116,13 @@ test('spawn rechecks model policy after worktree setup and cleans up on refusal'
   }], { claude: [{ name: 'fake' }], codex: [], opencode: [], cursor: [], copilot: [], vibe: [], antigravity: [] }, limits);
   const supervisor = new Supervisor({ registry, adapters: new AdapterRegistry([adapter]), cwd: repository });
 
+  const commands = [`touch ${started}; while [ ! -f ${release} ]; do sleep 0.01; done`];
+  await assert.rejects(supervisor.spawnAgent({ ...spawn, isolation: 'worktree' }), /operator review/);
+  await assert.rejects(access(started));
+  const old = process.env.SUBAGENT_MCP_TRUSTED_SETUP;
+  t.after(() => { if (old === undefined) delete process.env.SUBAGENT_MCP_TRUSTED_SETUP; else process.env.SUBAGENT_MCP_TRUSTED_SETUP = old; });
+  const git = async (ref: string) => (await exec('git', ['rev-parse', ref], { cwd: repository })).stdout.trim();
+  process.env.SUBAGENT_MCP_TRUSTED_SETUP = setupDigest(await git('--show-toplevel'), await git('HEAD'), commands);
   const spawning = supervisor.spawnAgent({ ...spawn, isolation: 'worktree' })
     .then(() => undefined, (error: unknown) => error);
   const deadline = Date.now() + 2_000;
