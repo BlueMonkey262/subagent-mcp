@@ -33,6 +33,17 @@ person's own files only with their yes, show diffs, and keep their comments and 
 
 Releases that change `models.yaml` or agent-config semantics must add a dated note here:
 
+- *2026-12-12, shared agent definitions and Claude notifications.* A project containing
+  only a roster or a legacy memory directory uses the install's agent definitions. A local
+  definition set or an explicit `SUBAGENT_MCP_AGENTS_DIR` remains authoritative. Back up
+  temporary project copies before removing them, then check `list_agent_configs` for the
+  source paths. Use `subagent-mcp events --follow --full` instead of tailing a worker log.
+  Restart the watcher to change its input. The status line script updates on its next run.
+  Restart the coordinator once idle and reopen Claude Code through the launcher to load the
+  new mod and notification acknowledgments. Existing workers keep their current code until
+  they drain. The acknowledgment covers the MCP transport. Claude can still suppress channel
+  events, so the mod also reconciles recent dashboard changes when the same session resumes.
+
 - *2026-11-14, `.subagents/` and `.agents/` are no longer tracked.* The repo now ships only templates
   (`.subagents/<name>.md.example`, `.subagents/models.yaml.example`,
   `.agents/agents/<name>.md.example`), and the rest of `.subagents/` and `.agents/` is gitignored. This

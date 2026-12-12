@@ -4,10 +4,10 @@ Shows the active subagent-mcp agents in the status line under the prompt, one co
 
     Harness - model - Agent type - Mathematician   12s · 7.3k new · 11.3k cached · 210 out
 
-- `hooks/register.tsx` polls the subagent-mcp server's `list_agents` every 2 seconds and writes the live
+- `hooks/register.tsx` polls the subagent-mcp server's `get_dashboard` every 2 seconds and writes the live
   agents to `live/<session_id>.json` in this folder. It draws nothing itself.
 - `../subagent-statusline.py` (the `statusLine` command in `~/.claude/settings.json`, refreshed every second)
-  reads that file and prints the rows, keeping only agents whose spawn directory matches the session's
+  reads that file and prints the rows, keeping only agents whose owning project matches the session's
   project, and ignoring the file if it is more than 10 seconds old.
 - Tokens are the agent's `cumulative_usage` from `list_agents`: finished turns plus the turn in
   progress. Input is split into `new` (processed fresh, cache writes included) and `cached` (cache
@@ -21,7 +21,9 @@ Shows the active subagent-mcp agents in the status line under the prompt, one co
   `list_agents` on a server that predates it (and tries `get_dashboard` again every 5 minutes, since a `/mcp`
   reconnect can bring a newer server).
 - Toasts (the `toasts` option, on by default): an agent finished or failed, an agent needs approval, an
-  ensemble completed. Ensemble members are reported once, with their ensemble. These matter most in the
+  ensemble completed. The session file keeps a checkpoint of IDs, turns and states so the same
+  session can catch up on completions still visible on the dashboard after a disconnect.
+  Ensemble members are reported once, with their ensemble. These matter most in the
   desktop app, which gets no channel events (SETUP.md step 4b).
 
 The `subagent-mcp` launcher loads this mod automatically (`CLAUDE_CODE_PLUGIN_DIRS`). The status line
