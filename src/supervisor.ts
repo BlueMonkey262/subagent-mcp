@@ -1296,6 +1296,9 @@ export class Supervisor {
       if (this.#stopping) throw new HostShutdownError();
       const hints = contextTools(worktree?.path ?? cwd, resolved.env.PATH);
       if (input.parentId && this.#agents.get(input.parentId)?.state !== "running") throw new SupervisorError("Inactive delegation parent");
+      if (input.parentId && this.#agents.get(input.parentId)?.meta.agentDefinition?.sha256 !== agentDefinition?.sha256) {
+        throw new SupervisorError("Nested delegation requires the same native agent definition");
+      }
       this.#launchTokens.add(childToken);
       const turn = await adapter.spawn({
         prompt: input.prompt + (input.result_schema ? '\nReturn only JSON matching this schema: ' + JSON.stringify(input.result_schema) : ''),

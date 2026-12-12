@@ -1248,7 +1248,8 @@ test("shared host binds nesting and descendant limits to the authenticated paren
   const cwd = await mkdtemp(join(tmpdir(), "host-lineage-"));
   const adapter = new FakeAdapter("codex");
   const base = registry();
-  const agents = new ConfigRegistry([...base.listAgents(), {
+  const { model: _pinned, ...general } = base.getAgent("general");
+  const agents = new ConfigRegistry([general, {
     ...base.getAgent("general"), name: "privileged", permission: { ...permission, default: "allow" },
   }, {
     ...base.getAgent("general"), name: "restricted", permission: { ...permission, default: "deny" },
@@ -1265,7 +1266,7 @@ test("shared host binds nesting and descendant limits to the authenticated paren
     return client;
   };
   try {
-    const request = { agent: "general", prompt: "work", description: "test", run_in_background: true };
+    const request = { agent: "general", model: "fake-model", prompt: "work", description: "test", run_in_background: true };
     const root = await supervisor.spawnAgent(request);
     const parent = await connect(0);
     await assert.rejects(parent.call("spawn_agent", { ...request, model: "alternate" }), /same eligible/);

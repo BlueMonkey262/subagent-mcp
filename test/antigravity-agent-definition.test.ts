@@ -213,6 +213,14 @@ test("spawn captures the real Antigravity definition, snapshots it, and refuses 
   assert.equal(metadata.portable, true);
   await access(metadata.snapshotPath);
 
+  await writeDefinition(definitionPath, "reviewer", "Changed child definition.");
+  await assert.rejects(supervisor.spawnAgent({
+    agent: "reviewer", prompt: "nested review", description: "review",
+    parentId: String(spawned["agent_id"]), run_in_background: true,
+  }), /same native agent definition/);
+  assert.equal(adapter.spawnRequests.length, 1);
+  await writeDefinition(definitionPath, "reviewer");
+
   adapter.emit(String(spawned["agent_id"]), "turn.completed", { turnId: "first", status: "completed", finalText: "done" });
   await waitUntil(() => supervisor.listAgents().find(item => item["agent_id"] === spawned["agent_id"])?.["state"] === "completed");
 
