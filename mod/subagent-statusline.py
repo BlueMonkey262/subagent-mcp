@@ -93,7 +93,9 @@ except Exception:
     pass
 
 def project_state(directory):
-    root = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    root = os.environ.get("XDG_STATE_HOME", "")
+    if not os.path.isabs(root):
+        root = os.path.expanduser("~/.local/state")
     key = hashlib.sha256(os.path.realpath(directory).encode()).hexdigest()[:32]
     return os.path.join(root, "subagent-mcp", "projects", key)
 

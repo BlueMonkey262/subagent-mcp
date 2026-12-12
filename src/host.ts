@@ -1,13 +1,13 @@
 import { buildDashboard } from "./dashboard.js";
 import { deliverCodexPing } from "./codex-notify.js";
-import { catalogJson, validateToolInput } from "./tool-catalog.js";
+import { catalogJson, TOOL_CATALOG, validateToolInput } from "./tool-catalog.js";
 import { spawn } from "node:child_process";
 import { createHash, randomBytes, createHmac } from "node:crypto";
-import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { AdapterRegistry } from "./adapters/adapter.js";
@@ -32,9 +32,8 @@ import type { ListAgentsInput, AgentSnapshot, SendMessageInput, SpawnAgentInput,
 import { Supervisor as SupervisorClass } from "./supervisor.js";
 import { EnsembleManager } from "./ensemble/manager.js";
 import { RoutingHistory } from "./routing/history.js";
-import { projectState, privateDirectory } from "./storage/private.js";
+import { projectKey, projectState, privateDirectory } from "./storage/private.js";
 import { z } from "zod";
-import { TOOL_CATALOG } from "./tool-catalog.js";
 import { checkForUpdate } from "./update-check.js";
 import { UsageLedger } from "./usage.js";
 
@@ -208,9 +207,7 @@ export interface HostPaths {
 
 export function hostPaths(cwd: string): HostPaths {
   const directory = projectState(cwd);
-  // Hash the canonical path: on macOS /tmp and /var are symlinks into /private, and a spawned
-  // host's process.cwd() reports the resolved path, so the client must hash the same string.
-  const hash = createHash("sha256").update(canonicalPath(cwd)).digest("hex").slice(0, 16);
+  const hash = projectKey(cwd);
   return {
     socketPath: join("/tmp", `subagent-mcp-${process.getuid!()}`, `${hash}.sock`),
     directory,
@@ -220,14 +217,6 @@ export function hostPaths(cwd: string): HostPaths {
     lockPath: join(directory, "host.lock"),
     logPath: join(directory, "host.log"),
   };
-}
-
-function canonicalPath(path: string): string {
-  try {
-    return realpathSync(path);
-  } catch {
-    return resolve(path);
-  }
 }
 
 export type HostRole = "owner" | "observe" | "approve" | "delegate";
@@ -1240,7 +1229,7 @@ async function dispatch(supervisor: Supervisor, method: string, params: unknown,
       input.timeout_seconds as number | undefined, input.since as string | undefined, input.max_result_chars as number | undefined);
     case "get_agent_result": return supervisor.getAgentResult(requiredString(input, 'agent'), input.turn as number | undefined, input.offset as number | undefined, input.limit as number | undefined,
       { raw: input.raw === true, fullHistory: input.full_history === true });
-    case "cleanup_worktree" : return supervisor.cleanupWorktree(requiredString(input, 'agent'));
+    case "cleanup_worktree": return supervisor.cleanupWorktree(requiredString(input, 'agent'));
     case "stop_agents": return supervisor.stopAgents(input.agents as string[] | undefined, input.group_id as string | undefined);
     case "stop_agent":
       return supervisor.stopAgent(requiredString(input, "agent"));
@@ -1476,7 +1465,7 @@ const savedTask = z.strictObject({
   state: z.enum(["queued", "starting", "completed", "blocked", "interrupted"]),
   input: z.strictObject({
     ...TOOL_CATALOG.find(tool => tool.name === "spawn_agent")!.inputSchema,
-    codexThread: z.uuid().optional(),
+    codexThread: z.guid().optional(),
   }),
   dependencies: z.array(z.strictObject({ agent: z.string().min(1), turn: z.number().int().positive() })),
   start_at: z.iso.datetime().optional(), notify: z.enum(["always", "never", "on_failure"]).optional(),
@@ -1496,6 +1485,17 @@ export async function readSnapshot(path: string) {
     pending: z.array(savedTask).default([]),
     undeliveredPings: z.array(z.record(z.string(), z.unknown())).default([]),
   }).parse(JSON.parse(data));
+  const ids = [...parsed.agents.map(agent => agent.id), ...parsed.pending.map(task => task.id)];
+  if (new Set(ids).size !== ids.length) throw new Error("Duplicate IDs in host snapshot");
+  for (const task of parsed.pending) {
+    if (task.state !== "starting" && task.state !== "queued") continue;
+    const input: Record<string, unknown> = task.input;
+    if ((!task.start_at && !task.dependencies.length) || input.delay_seconds !== undefined ||
+        (input.start_at !== undefined && input.start_at !== task.start_at) ||
+        (Array.isArray(input.depends_on) && input.depends_on.length !== task.dependencies.length)) {
+      throw new Error("Inconsistent queued task in host snapshot");
+    }
+  }
   return { ...parsed, pending: parsed.pending as unknown as Parameters<Supervisor["restorePending"]>[0] };
 }
 
@@ -1507,7 +1507,12 @@ function isSnapshot(value: unknown): value is AgentSnapshot {
     && typeof value["model"] === "string"
     && typeof value["agentConfig"] === "string"
     && typeof value["cwd"] === "string"
-    && typeof value["state"] === "string"
+    && ["starting", "running", "needs_approval", "completed", "failed", "interrupted"].includes(String(value.state))
+    && typeof value.background === "boolean"
+    && (value.timeoutSeconds === null || typeof value.timeoutSeconds === "number")
+    && (value.meta === undefined || (isRecord(value.meta) && Number.isSafeInteger(value.meta.turn)
+      && Array.isArray(value.meta.history) && value.meta.history.every(isRecord)
+      && (value.meta.ancestors === undefined || z.array(z.string()).max(2).safeParse(value.meta.ancestors).success)))
     && typeof value["createdAt"] === "string"
     && typeof value["updatedAt"] === "string";
 }

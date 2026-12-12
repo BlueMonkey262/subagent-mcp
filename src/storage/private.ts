@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { chmod, lstat, mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 
 export function projectKey(cwd: string): string {
   let path = resolve(cwd);
@@ -11,7 +11,8 @@ export function projectKey(cwd: string): string {
 }
 
 export function projectState(cwd: string): string {
-  return join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "subagent-mcp", "projects", projectKey(cwd));
+  const base = process.env.XDG_STATE_HOME;
+  return join(base && isAbsolute(base) ? base : join(homedir(), ".local", "state"), "subagent-mcp", "projects", projectKey(cwd));
 }
 
 export async function privateDirectory(directory: string): Promise<void> {

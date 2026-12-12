@@ -133,7 +133,7 @@ antigravityAgentFile: .agents/agents/subagent-general.md
 ```
 
 At spawn the bridge resolves and validates that file, records its SHA-256, tools and source path,
-and writes an exact copy under `.subagents/memory/antigravity-agents/`. A global fallback is
+and writes an exact copy in the `antigravity-agents/` subdirectory of `subagent-mcp state-path`. A global fallback is
 allowed but reported as `portable: false`. `subagent-mcp antigravity doctor` audits every
 Antigravity config, and `subagent-mcp antigravity vendor <agent-config>` copies a resolved global
 definition into the project's `.agents/agents/` directory.
