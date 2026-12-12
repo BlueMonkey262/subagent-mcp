@@ -41,6 +41,7 @@ export interface ResolveAgentOptions {
   readonly model?: string;
   readonly backend?: Backend;
   readonly reasoningEffort?: string;
+  readonly resume?: boolean;
 }
 
 export interface AgentConfigSource {
@@ -59,12 +60,6 @@ export interface AgentConfigSource {
   providerLimits(): Readonly<Record<string, ProviderLimit>>;
   configWarning(): string | undefined;
 }
-
-/**
- * Backends with no effort parameter. Cursor folds effort into the model id instead; Vibe sets
- * thinking per model alias in its own config.toml and has no per-run CLI flag for it.
- */
-const EFFORT_REJECTED_BACKENDS = new Set<Backend>(["opencode", "cursor", "vibe"]);
 
 /** Backends added after the original roster format; a models.yaml may omit them. */
 const LATER_BACKENDS = new Set<Backend>(["antigravity", "cursor", "copilot", "vibe"]);
@@ -177,9 +172,17 @@ export class ConfigRegistry implements AgentConfigSource {
         { agent: agent.name, pinnedReasoningEffort: agent.reasoningEffort, requestedReasoningEffort: options.reasoningEffort },
       );
     }
-    const reasoningEffort = agent.reasoningEffort ?? options.reasoningEffort;
-    if (reasoningEffort !== undefined && EFFORT_REJECTED_BACKENDS.has(backend)) {
-      throw effortIgnoredError(backend, reasoningEffort);
+    const reasoningEffort = agent.reasoningEffort ?? options.reasoningEffort ?? (options.resume ? undefined : modelEntry.defaultEffort);
+    if (reasoningEffort !== undefined && backend === "cursor") {
+      throw new ConfigurationError(`Backend "cursor" does not honor effort "${reasoningEffort}". Cursor folds effort into the model id (for example grok-4.7-high).`, { backend, effort: reasoningEffort });
+    }
+    if (backend === "vibe" && reasoningEffort !== undefined) {
+      if (!modelEntry.provider || !modelEntry.upstreamModel || !modelEntry.thinkingLevels?.length) {
+        throw new ConfigurationError(`Vibe effort requires provider, upstreamModel and thinkingLevels for "${model}" in models.yaml. See list_models with live data after a CLI run.`);
+      }
+      if (!modelEntry.thinkingLevels.includes(reasoningEffort)) {
+        throw new ConfigurationError(`Unsupported Vibe effort "${reasoningEffort}" for ${model}. Choose ${modelEntry.thinkingLevels.join(", ")}.`);
+      }
     }
     if (backend !== "vibe" && agent.vibeTransport !== undefined) {
       throw new ConfigurationError(
@@ -211,6 +214,7 @@ export class ConfigRegistry implements AgentConfigSource {
       backend,
       model,
       ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+      ...(backend === "vibe" && modelEntry.upstreamModel ? { vibeUpstreamModel: modelEntry.upstreamModel } : {}),
       ...(modelEntry.provider === undefined ? {} : { modelProvider: modelEntry.provider }),
     };
   }
@@ -364,6 +368,10 @@ export async function loadModelRoster(path: string): Promise<ModelRoster> {
 export async function loadModelsFile(path: string): Promise<ModelsFile> {
   const source = await readFile(path, "utf8");
   const root = parseYamlObject(source, path);
+  const defaults = root["defaultEffort"] ?? {};
+  if (!isRecord(defaults) || Object.keys(defaults).some(key => key !== "opencode" && key !== "vibe")) {
+    throw new ConfigurationError(`${path}: defaultEffort must be a mapping keyed by opencode or vibe`);
+  }
   const rawModels = isRecord(root["models"]) ? root["models"] : root;
   const roster = Object.fromEntries(
     BACKENDS.map((backend) => [
@@ -373,27 +381,33 @@ export async function loadModelsFile(path: string): Promise<ModelsFile> {
       // every key they do provide and for the pre-existing backends.
       LATER_BACKENDS.has(backend) && rawModels[backend] === undefined
         ? []
-        : parseModelEntries(rawModels[backend], path, backend),
+        : parseModelEntries(rawModels[backend], path, backend, optionalString(defaults, backend, path)),
     ]),
   ) as Record<Backend, readonly ModelEntry[]>;
   return { roster, limits: parseServerLimits(root, path) };
 }
 
-function parseModelEntries(value: unknown, path: string, backend: Backend): readonly ModelEntry[] {
+function parseModelEntries(value: unknown, path: string, backend: Backend, fallback?: string): readonly ModelEntry[] {
   if (!Array.isArray(value)) {
     throw new ConfigurationError(`${path}: models.${backend} must be an array (it may be empty)`);
   }
   const entries = value.map((item, index): ModelEntry => {
-    if (typeof item === "string" && item.trim() !== "") return { name: item };
+    if (typeof item === "string" && item.trim() !== "") item = { name: item };
     if (!isRecord(item)) {
       throw new ConfigurationError(`${path}: models.${backend}[${index}] must be a string or object`);
     }
     const name = requiredString(item, "name", `${path}: models.${backend}[${index}]`);
+    const defaultEffort = backend === "opencode" || backend === "vibe" ? optionalString(item, "defaultEffort", path) ?? fallback : undefined;
+    const upstreamModel = backend === "vibe" ? optionalString(item, "upstreamModel", path) : undefined;
+    const thinkingLevels = backend === "vibe" ? stringArray(item["thinkingLevels"], `${path}: ${name}.thinkingLevels`) : [];
     const version = optionalString(item, "version", path);
     const description = optionalString(item, "description", path);
     const provider = optionalString(item, "provider", path);
     return {
       name,
+      ...(defaultEffort === undefined ? {} : { defaultEffort }),
+      ...(upstreamModel === undefined ? {} : { upstreamModel }),
+      ...(thinkingLevels.length ? { thinkingLevels } : {}),
       ...(version === undefined ? {} : { version }),
       ...(description === undefined ? {} : { description }),
       ...(provider === undefined ? {} : { provider }),
@@ -615,18 +629,6 @@ function optionalPositiveNumber(record: UnknownRecord, key: string, context: str
     throw new ConfigurationError(`${context}: ${key} must be a positive number`);
   }
   return value;
-}
-
-function effortIgnoredError(backend: Backend, effort: string): ConfigurationError {
-  const detail = backend === "cursor"
-    ? `Cursor folds effort into the model id (for example grok-4.7-high). Pass that model and omit effort.`
-    : backend === "vibe"
-      ? `Vibe sets thinking per model alias in ~/.vibe/config.toml and has no per-run flag. Use an alias configured with the thinking level you want.`
-      : `OpenCode has no reasoning-effort parameter, so the run would silently use the model's default.`;
-  return new ConfigurationError(
-    `Backend "${backend}" does not honor effort "${effort}". ${detail} Remove effort, or use Claude, Codex, Antigravity, or Copilot.`,
-    { backend, effort },
-  );
 }
 
 function modelSelectionError(backend: Backend, requested: string | undefined, models: readonly ModelEntry[]): ConfigurationError {

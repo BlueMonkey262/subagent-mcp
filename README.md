@@ -331,8 +331,7 @@ against the repository, tests, and the operator's actual request.
   over the same stdio control-request channel. `spawn_agent`'s optional `effort`
   (`low`/`medium`/`high`/`xhigh`/`max`, or an agent config's `reasoningEffort` frontmatter
   field) is passed as `--effort` at launch; changing it on `send_message` only takes effect
-  when the session has to cold-start. OpenCode and Cursor reject `effort` instead of ignoring it
-  (Cursor folds effort into the model id). Claude agents launch with `--permission-mode auto` by
+  when the session has to cold-start. Cursor folds effort into the model ID and rejects `effort`. Claude agents launch with `--permission-mode auto` by
   default (previously `manual`); set `permission.mode` in an agent's frontmatter to `manual`,
   `acceptEdits`, `plan`, `dontAsk`, or `bypassPermissions` to override. The agent's `allow`/`deny`
   rules and the approval bridge still apply on top of the mode. Other backends ignore it.
@@ -368,11 +367,9 @@ against the repository, tests, and the operator's actual request.
   Codex. Check `thread.settings.updated` in `get_agent_events` for the effective reviewer
   reported by Codex. Approval callbacks that reach the bridge still use the agent's approval
   rules. Requests for additional permission profiles are declined and reported in the event log.
-- **OpenCode**: drives one shared `opencode serve --pure` process (verified against
-  `opencode 1.17.6`), with each agent as a `directory`-scoped session on that one server. This
-  adapter is **polling-only by design** — no SSE — per the brief's own guidance that `GET
-  /event` is best-effort and has regressed across releases; `GET /session/{id}/message`'s
-  `info.time.completed` marker is the authoritative terminal signal it polls instead.
+- **OpenCode** uses a shared server with directory-scoped sessions. On v2 the bridge checks
+  `effort` against the model's live variants and sends `model.variant` at session creation or
+  when switching variants. Tested with OpenCode 2.2.5. The legacy v1 adapter rejects effort.
 - **Antigravity**: drives `agy --input-format stream-json --output-format stream-json`, one
   persistent process per conversation. The CLI `conversation_id` is the resumable agent ID;
   cold resumes launch with `--conversation <id>`. It maps `init`, `step_update`, and `result`
@@ -430,8 +427,7 @@ against the repository, tests, and the operator's actual request.
   reads and denies everything else (verified live: `bash` and `write_file` come back `tool_denied`).
   `--enabled-tools read_file --enabled-tools grep` is passed too, but Vibe 3.1.2 does not use it to
   hide its core tools, so the `ask` agent is what keeps the run read-only. Vibe cannot enforce per-command `allow`/`deny` lists, so configs
-  that set them are refused. `effort` is refused too: Vibe sets thinking per model alias in its
-  own config. The agent config's instructions go into the first prompt, not
+  that set them are refused. Both Vibe transports support [session effort](#reasoning-effort). The agent config's instructions go into the first prompt, not
   `--system-prompt-file`, which would replace Vibe's coding-agent instructions. `stop_agent`
   sends SIGTERM to Vibe itself (it stops its tools and writes the export), then kills the
   process group after a grace period. See [`docs/protocol/vibe.md`](docs/protocol/vibe.md).
@@ -445,7 +441,7 @@ against the repository, tests, and the operator's actual request.
   rule is made to ask too; reads otherwise run unasked. `allow_for_session` maps to Vibe's
   session-only grant, never its "always allow", which Vibe saves to its config. The model is set
   per process (`VIBE_ACTIVE_MODEL`), so `~/.vibe/config.toml` is never written. ACP agent ids start
-  with `acp:` and keep their transport for life. `vibeMaxPriceUsd` and `effort` are refused.
+  with `acp:` and keep their transport for life. ACP refuses `vibeMaxPriceUsd`.
   See [`docs/protocol/vibe-acp.md`](docs/protocol/vibe-acp.md).
 ## Operational limits
 
@@ -795,9 +791,53 @@ Spawn options:
   individual outcomes and is safe to repeat. Task IDs can be used for waiting,
   result lookup, and cancellation after launch.
 
-Effort support is reported by discovery. OpenCode currently has no verified effort
-mapping in this adapter; Cursor uses model IDs containing effort; Copilot passes `--reasoning-effort`;
-Vibe uses model aliases whose own config sets thinking. Unsupported
-values remain errors. Usage and monetary cost are reported only when supplied by
+### Reasoning effort
+
+Set defaults for new sessions in `models.yaml`. This example shows the relevant keys only.
+
+```yaml
+defaultEffort:
+  opencode: high
+  vibe: high
+models:
+  opencode:
+    - name: openai/gpt-6.1-sol
+      defaultEffort: low
+  vibe:
+    - name: mistral-large-4-0
+      provider: mistral
+      upstreamModel: mistral-large-4-0
+      thinkingLevels: [low, medium, high]
+```
+
+An agent's `reasoningEffort` pin is binding. Otherwise `spawn_agent.effort` takes priority
+over the model default, then the backend default. Omitting all three keeps the backend's
+own settings. Choose a backend default only if the models you use support it.
+Existing sessions retain their last effort across ordinary and queued follow-ups.
+
+- **OpenCode v2** accepts a [variant ID](https://opencode.ai/docs/models#variants) from
+  `list_models(backend="opencode", live=true)`. Use `send_message.effort` to switch variants.
+  A variant can also change headers or other settings. Check custom variants before using them.
+- **Vibe CLI and ACP** accept a [thinking level](https://docs.mistral.ai/vibe/code/cli/configuration-reference)
+  at spawn. After a CLI run, copy `provider`, `upstream_model` and `thinking_levels` from
+  `list_models(backend="vibe", live=true)` into the roster fields shown above.
+  The bridge passes the identity and level in the child's `VIBE_MODELS` environment.
+  Keep the identity in sync with Vibe. An existing `VIBE_MODELS` override conflicts with this option.
+  Vibe 3.1.2 restores the original level on resume. Spawn another agent to change it.
+- Cursor encodes effort in the model ID. Copilot accepts `--reasoning-effort`.
+
+#### Prompt cache on effort changes
+
+A variant switch can make part or all of the previous prefix ineligible for reuse.
+OpenCode resume results include a warning when effort changes. Check reported
+`cachedInputTokens` over comparable turns to measure actual reuse.
+
+| Provider | Effect of switching |
+| --- | --- |
+| [Anthropic](https://platform.claude.com/docs/en/build-with-claude/thinking-troubleshooting) | Thinking mode and budget changes invalidate message breakpoints. Effort changes can also affect earlier breakpoints. |
+| [OpenAI](https://developers.openai.com/api/docs/guides/prompt-caching) | Changing top-level effort can change the hidden prefix. Some models support an appended configuration update. The bridge cannot assume an OpenCode variant uses that mechanism. |
+| [Mistral](https://docs.mistral.ai/inference/conversations/advanced/prompt-caching), [DeepSeek](https://api-docs.deepseek.com/api/create-chat-completion/), GLM and other routes | Reuse across effort changes is unverified. A gateway can change the rendered request. Keep effort stable when cache cost matters. |
+
+Usage and monetary cost are reported only when supplied by
 the backend; the bridge does not invent price estimates (Vibe's own estimate is
 labelled `costBasis: estimated`).

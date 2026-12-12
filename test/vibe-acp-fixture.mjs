@@ -121,6 +121,7 @@ function handle(message) {
       const running = model === "unknown-alias" ? "mistral-medium-3.5" : model;
       usageUpdate(sessionId);
       send({ id, result: { sessionId, modes: { currentModeId: "accept-edits" }, configOptions: [
+        { id: "thinking", currentValue: JSON.parse(process.env.VIBE_MODELS ?? "{}")[running]?.thinking ?? "high" },
         { id: "mode", currentValue: "accept-edits", type: "select", options: [] },
         { id: "model", currentValue: running, type: "select", options: [{ value: "mistral-medium-3.5" }, { value: "zai-glm-5-3-flash" }] },
       ] } });

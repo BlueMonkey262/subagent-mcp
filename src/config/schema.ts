@@ -26,8 +26,7 @@ export interface AgentConfig {
   readonly model?: string;
   /**
    * Pinned when present. Claude, Codex, Antigravity, and Copilot honor supported effort levels.
-   * OpenCode and Cursor reject it: OpenCode has no effort parameter, and Cursor folds effort
-   * into the model id.
+   * OpenCode v2 uses variants, Vibe uses session thinking, and Cursor uses model IDs.
    */
   readonly reasoningEffort?: string;
   /** Antigravity-only custom-agent name, passed to `agy --agent`. */
@@ -59,15 +58,16 @@ export interface AgentConfig {
 export interface ModelEntry {
   /** Exact value accepted by a spawn call and passed to the backend. */
   readonly name: string;
-  /** Actual model id behind an endpoint alias; absent for ordinary roster entries. */
+  readonly defaultEffort?: string;
+  readonly thinkingLevels?: readonly string[];
+  /** Actual model id behind a Vibe or endpoint alias; absent for ordinary roster entries. */
   readonly upstreamModel?: string;
   /** Provider/backend version identifier for non-stationary routing records. */
   readonly version?: string;
   readonly description?: string;
   /**
    * Backend-specific model-provider override (Codex's `modelProvider` on `thread/start` /
-   * `thread/resume`, resolved against `~/.codex/config.toml`'s `[model_providers.*]`). Other
-   * backends ignore it.
+   * `thread/resume`, resolved against `~/.codex/config.toml`'s `[model_providers.*]`). Vibe uses it to identify the alias when setting thinking.
    */
   readonly provider?: string;
 }
@@ -119,6 +119,7 @@ export interface ModelConcurrencyRule {
 
 export interface ResolvedAgentConfig extends Omit<AgentConfig, "model"> {
   readonly model: string;
-  /** From the matching roster entry's `provider`. Only Codex honors this. */
+  /** From the matching roster entry's `provider`. Used by Codex and Vibe. */
   readonly modelProvider?: string;
+  readonly vibeUpstreamModel?: string;
 }

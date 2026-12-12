@@ -19,7 +19,7 @@ import {
   type AcpToolCall,
 } from "./acp-events.js";
 import { parsePermissionOptions, selectPermissionOption, supportedDecisions, vibeAcpToolEnv, type PermissionOption } from "./acp-permissions.js";
-import { composeVibePrompt, VibeAdapterError } from "./arguments.js";
+import { composeVibePrompt, VibeAdapterError, vibeEffortEnv } from "./arguments.js";
 
 /**
  * Mistral Vibe over the Agent Client Protocol (`vibe-acp`, verified against 3.1.2;
@@ -73,7 +73,7 @@ export interface VibeAcpAdapterOptions {
   readonly providerFor?: (model: string) => Promise<string | undefined>;
 }
 
-type TurnRequest = Pick<SpawnRequest, "model" | "cwd" | "env" | "permission" | "maxTurns" | "timeoutMs" | "vibeMaxTokens" | "vibeMaxPriceUsd">;
+type TurnRequest = Pick<SpawnRequest, "model" | "modelProvider" | "vibeUpstreamModel" | "reasoningEffort" | "cwd" | "env" | "permission" | "maxTurns" | "timeoutMs" | "vibeMaxTokens" | "vibeMaxPriceUsd">;
 
 interface AcpTurn {
   readonly id: string;
@@ -201,7 +201,7 @@ export class VibeAcpAdapter implements BackendAdapter {
       cwd: request.cwd,
       // The model is per process: ACP's own model option would rewrite the user's global Vibe config.
       // Tool overrides last, so an agent's env cannot reopen what its deny rules need to see.
-      env: { ...process.env, ...this.#options.env, ...request.env, VIBE_ACTIVE_MODEL: request.model, ...vibeAcpToolEnv(request.permission.deny) },
+      env: { ...vibeEffortEnv(request, { ...process.env, ...this.#options.env, ...request.env }), VIBE_ACTIVE_MODEL: request.model, ...vibeAcpToolEnv(request.permission.deny) },
       shell: false,
       windowsHide: true,
       detached: true,
@@ -233,6 +233,13 @@ export class VibeAcpAdapter implements BackendAdapter {
         if (typeof created?.sessionId !== "string" || created.sessionId === "") throw new VibeAdapterError("vibe-acp returned no session id");
         sessionId = created.sessionId;
         assertModel(created, request.model);
+        if (request.reasoningEffort !== undefined) {
+          const options = Array.isArray(created.configOptions) ? created.configOptions : [];
+          const thinking = options.find(option => isRecord(option) && option.id === "thinking");
+          if (!isRecord(thinking) || thinking.currentValue !== request.reasoningEffort) {
+            throw new VibeAdapterError(`Vibe did not confirm thinking "${request.reasoningEffort}" for ${request.model}`);
+          }
+        }
       } else {
         sessionId = resumeSessionId;
         try {

@@ -134,14 +134,15 @@ Work.
   );
 });
 
-test("OpenCode and Cursor reject effort instead of dropping it", async () => {
+test("OpenCode defaults yield to session effort and Cursor rejects effort", async () => {
   const { agents, models } = await fixture();
   await writeFile(models, `models:
   claude: []
   codex: []
-  opencode: [ollama/local]
+  opencode: [ollama/local, { name: ollama/other, defaultEffort: low }]
   antigravity: []
   cursor: [grok-4.7-high]
+defaultEffort: { opencode: medium }
 `);
   await writeFile(join(agents, "oc.md"), `---
 name: oc
@@ -159,10 +160,10 @@ description: Cursor agent
 Work.
 `);
   const registry = await loadConfigRegistry({ agentsDirectory: agents, modelsFile: models });
-  assert.throws(
-    () => registry.resolveAgent({ agent: "oc", reasoningEffort: "xhigh" }),
-    /does not honor effort/,
-  );
+  assert.equal(registry.resolveAgent({ agent: "oc" }).reasoningEffort, "medium");
+  assert.equal(registry.resolveAgent({ agent: "oc", resume: true }).reasoningEffort, undefined);
+  assert.equal(registry.roster.opencode[1]?.defaultEffort, "low");
+  assert.equal(registry.resolveAgent({ agent: "oc", reasoningEffort: "xhigh" }).reasoningEffort, "xhigh");
   assert.throws(
     () => registry.resolveAgent({ agent: "cursor", model: "grok-4.7-high", reasoningEffort: "high" }),
     /folds effort into the model id/,
