@@ -389,3 +389,12 @@ test("get_agent_diff runs no filter, textconv or fsmonitor the worktree configur
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("status line uses the owning project and config without reading worker snapshots", async () => {
+  const { supervisor } = fixture();
+  await supervisor.spawnAgent({ agent: "general", prompt: "work", description: "test", run_in_background: true });
+  const [agent] = buildDashboard(supervisor, undefined).agents as Record<string, unknown>[];
+  assert.equal(agent?.agent_config, "general");
+  assert.equal(agent?.project_key, (await import("../src/storage/private.js")).projectKey("/work"));
+  await supervisor.stopAgent(String(agent?.agent_id));
+});

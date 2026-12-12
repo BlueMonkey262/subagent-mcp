@@ -1,3 +1,4 @@
+import { projectKey } from "./storage/private.js";
 import { isDeepStrictEqual } from "node:util";
 import { contextTools, withContextTools } from "./context-tools.js";
 import { dependencyContext } from "./dependencies.js";
@@ -428,6 +429,7 @@ export class Supervisor {
   readonly #registry: AgentConfigSource;
   readonly #adapters: AdapterRegistry;
   readonly #cwd: string;
+  readonly #projectKey: string;
   readonly #capacity: AgentCapacity;
   readonly #shared: SharedSupervisorState | undefined;
   /** Per-provider cooldown and failure counts (models.yaml `providerLimits`); the slots live in `#capacity`. */
@@ -499,6 +501,7 @@ export class Supervisor {
     this.#shared = options.shared;
     this.#adapters = options.adapters;
     this.#cwd = options.cwd;
+    this.#projectKey = projectKey(options.cwd);
     this.#onDetachedSettled = options.onDetachedSettled;
     this.#codexResumeIdleMs = options.codexResumeIdleMs;
     this.#antigravityResolver = options.antigravityResolver ?? new FileAntigravityAgentResolver();
@@ -2460,6 +2463,8 @@ export class Supervisor {
 
   #publicRecord(record: AgentRecord): Readonly<Record<string, unknown>> {
     return {
+      project_key: this.#projectKey,
+      agent_config: record.agentConfig,
       turn: record.meta.turn,
       group_id: record.meta.group_id,
       ...(record.meta.ensemble === undefined ? {} : { ensemble_id: record.meta.ensemble.id, ensemble_role: record.meta.ensemble.role }),
