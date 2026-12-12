@@ -460,6 +460,7 @@ export async function connectHost(options: {
   readonly cwd: string;
   readonly observeOnly?: boolean;
   readonly agentsDirectory: string;
+  readonly fallbackAgentsDirectory?: string;
   readonly modelsFile: string;
   readonly modelsFileChecked?: readonly string[];
   readonly scriptPath: string;
@@ -891,8 +892,15 @@ async function runHostRuntime(paths: HostPaths, worker?: WorkerHostOptions): Pro
   const agentsDirectory = process.env.SUBAGENT_MCP_AGENTS_DIR ?? join(cwd, ".subagents");
   const models = resolveModelsFile({ cwd });
   const modelsFileChecked = parseModelsFileChecked(process.env[MODELS_FILE_CHECKED_ENV]) ?? models.checked;
+  // Pre-upgrade routers already carry the launcher's two-path project/install roster search.
+  // Their workers run from sealed copies, so installRoot() there is not the live install.
+  const legacyInstall = agentsDirectory === join(cwd, ".subagents") && modelsFileChecked.length === 2 &&
+    modelsFileChecked[0] === join(agentsDirectory, "models.yaml") && modelsFileChecked[1] === models.path
+    ? dirname(models.path) : undefined;
+  const fallback = process.env.SUBAGENT_MCP_AGENT_FALLBACK ?? legacyInstall;
   const live = new LiveConfig({
     agentsDirectory,
+    ...(fallback && fallback !== agentsDirectory ? { fallbackAgentsDirectory: fallback } : {}),
     modelsFile: models.path,
     modelsFileChecked,
   });
@@ -1457,6 +1465,7 @@ async function startDaemon(
   options: {
     readonly cwd: string;
     readonly agentsDirectory: string;
+    readonly fallbackAgentsDirectory?: string;
     readonly modelsFile: string;
     readonly modelsFileChecked?: readonly string[];
     readonly scriptPath: string;
@@ -1482,6 +1491,7 @@ async function startDaemon(
         SUBAGENT_MCP_ROUTER: "1",
         SUBAGENT_MCP_STARTER_PID: String(process.pid),
         SUBAGENT_MCP_AGENTS_DIR: options.agentsDirectory,
+        SUBAGENT_MCP_AGENT_FALLBACK: options.fallbackAgentsDirectory ?? "",
         [MODELS_FILE_ENV]: options.modelsFile,
         [MODELS_FILE_CHECKED_ENV]: JSON.stringify(options.modelsFileChecked ?? [options.modelsFile]),
       },

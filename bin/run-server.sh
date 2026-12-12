@@ -16,10 +16,6 @@ if [[ ! -f "$ROOT/dist/src/server.js" ]]; then
     exit 1
 fi
 
-if [[ -z "${SUBAGENT_MCP_AGENTS_DIR:-}" && ! -d "$PWD/.subagents" ]]; then
-    export SUBAGENT_MCP_AGENTS_DIR="$ROOT/.subagents"
-fi
-
 # Endpoints (NIM / generic OpenAI-compatible) are managed by `subagent-mcp endpoint ...`, which writes
 # litellm.yaml and opencode.json here. Codex and Claude agents reach them through a local litellm proxy;
 # OpenCode talks to them directly.

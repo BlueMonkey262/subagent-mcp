@@ -41,6 +41,7 @@ async function main(): Promise<void> {
   const host = new HostSession({
     cwd,
     agentsDirectory,
+    ...(process.env.SUBAGENT_MCP_AGENTS_DIR ? {} : { fallbackAgentsDirectory: `${installRoot()}/.subagents` }),
     modelsFile: models.path,
     modelsFileChecked: models.checked,
     scriptPath: fileURLToPath(import.meta.url),

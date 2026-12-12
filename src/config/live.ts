@@ -199,6 +199,8 @@ export class LiveConfig implements AgentConfigSource {
     this.#closeWatchers();
     const onEvent = (): void => this.#schedule();
     this.#watch(this.options.agentsDirectory, dirname(this.options.agentsDirectory), onEvent);
+    const fallback = this.options.fallbackAgentsDirectory;
+    if (fallback) this.#watch(fallback, dirname(fallback), onEvent);
     this.#watch(this.options.modelsFile, dirname(this.options.modelsFile), onEvent);
   }
 
