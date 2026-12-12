@@ -59,6 +59,8 @@
 # blockModels: ["*grok*", "codex:gpt-5.6-sol"]     # globs, optionally "backend:" prefixed
 # blockClaudeModels: true                          # Claude subagents use Claude Code's own Agent tool
 
+# Optional defaults for new sessions. A model entry can override its backend default.
+# defaultEffort: { opencode: high, vibe: high }
 models:
   claude:
     - name: claude-sonnet-5-5
@@ -120,8 +122,14 @@ models:
 
   vibe:
     # Mistral Vibe model aliases. Vibe keeps its own login (`vibe --setup`) and model table; these
-    # aliases are the values Vibe accepts, and thinking is set per alias rather than by effort.
+    # fields below enable session effort. Match the provider, upstream model and levels to your CLI export.
     - name: mistral-medium-3.5
+      provider: mistral
+      upstreamModel: mistral-vibe-cli-latest
+      thinkingLevels: ["off", high]
       description: Mistral Medium 3.5 alias through Vibe (plan or API key)
     - name: zai-glm-5-3-flash
+      provider: mistral
+      upstreamModel: zai-glm-5-3-flash
+      thinkingLevels: [low, high, max]
       description: GLM-5.3 Flash hosted by Mistral, as a Vibe model alias

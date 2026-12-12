@@ -389,3 +389,15 @@ test("closeAll() kills a vibe-acp process that is still starting", async () => {
   await assert.rejects(spawn, /could not start a session/);
   assert.ok(Date.now() - started < 10_000, "the spawn ended with closeAll, not at the startup timeout");
 });
+
+test("ACP applies thinking in the child environment without persisting a config option", async () => {
+  const h = await harness();
+  const adapter = h.make();
+  try {
+    const turn = await adapter.spawn(request(h.dir, "hi", { reasoningEffort: "low", modelProvider: "mistral", vibeUpstreamModel: "test" }));
+    await until(adapter, turn.agentId, completed);
+    assert.equal((await h.entries()).some(entry => entry.method === "session/set_config_option"), false);
+  } finally {
+    await adapter.closeAll();
+  }
+});

@@ -111,3 +111,18 @@ export function composeVibePrompt(systemPrompt: string, prompt: string): string 
   if (instructions === "") return prompt;
   return `<subagent_instructions>\n${instructions}\n</subagent_instructions>\n\n<task>\n${prompt}\n</task>`;
 }
+
+// Vibe 3.1.2 silently ignores sparse environment models. Re-state the alias identity
+// so the environment layer can merge thinking without writing the shared config.
+export function vibeEffortEnv(
+  request: Pick<SpawnRequest, "model" | "modelProvider" | "vibeUpstreamModel" | "reasoningEffort">,
+  env: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  if (request.reasoningEffort === undefined) return env;
+  if (!request.modelProvider || !request.vibeUpstreamModel) throw new VibeAdapterError("Vibe effort needs provider and upstreamModel");
+  if (Object.keys(env).some(key => /^VIBE_MODELS(?:__|$)/i.test(key))) {
+    throw new VibeAdapterError("Vibe effort conflicts with an existing VIBE_MODELS override");
+  }
+  const model = { alias: request.model, name: request.vibeUpstreamModel, provider: request.modelProvider, thinking: request.reasoningEffort };
+  return { ...env, VIBE_MODELS: JSON.stringify({ [request.model]: model }) };
+}

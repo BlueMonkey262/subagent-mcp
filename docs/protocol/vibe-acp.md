@@ -32,8 +32,12 @@ The process stays warm between turns and is closed after 10 idle minutes; the ne
 `set_config_option model` calls Vibe's `config/model/write`, which **persists `active_model` to
 the user's `~/.vibe/config.toml`** (observed live), so it is never used. The `model` config
 option in the `session/new` response is checked: a mismatch (an alias Vibe does not have) fails
-the spawn instead of silently running Vibe's default. `thinking` is also written to config, so
-`effort` stays refused.
+the spawn instead of silently running Vibe's default. The ACP `thinking` setter also persists to disk.
+Instead both transports use a process-local `VIBE_MODELS` map keyed by alias with
+`alias`, `provider`, `name` and `thinking`. Vibe ignores sparse environment entries.
+ACP verifies the new session's reported thinking before prompting. CLI checks the
+completed export. Vibe 3.1.2 restored the original effort on a resumed request to a
+local mock provider even with a changed environment, so the supervisor refuses changes.
 
 ## Approvals
 

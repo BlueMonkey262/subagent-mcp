@@ -44,6 +44,12 @@ person's own files only with their yes, show diffs, and keep their comments and 
 
 Releases that change `models.yaml` or agent-config semantics must add a dated note here:
 
+- *2026-12-12, OpenCode and Vibe effort.* Existing rosters keep their defaults. To opt in,
+  set `defaultEffort` per backend or model in `models.yaml`, or pass `effort` at spawn.
+  OpenCode v2 uses model variants. For Vibe, copy the alias's provider, upstream model and
+  thinking levels from the last CLI export as shown in [Reasoning effort](README.md#reasoning-effort).
+  Vibe keeps the selected level for the session.
+
 - *2026-11-14, `.subagents/` and `.agents/` are no longer tracked.* The repo now ships only templates
   (`.subagents/<name>.md.example`, `.subagents/models.yaml.example`,
   `.agents/agents/<name>.md.example`), and the rest of `.subagents/` and `.agents/` is gitignored. This

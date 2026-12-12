@@ -53,11 +53,9 @@ export const TOOL_CATALOG: readonly ToolDefinition[] = [
       description: z.string().describe("Short human-readable label for this delegation"),
       model: z.string().optional().describe("Required unless the agent config pins a model"),
       effort: z.string().optional().describe(
-        "Reasoning effort for this agent: \"low\"/\"medium\"/\"high\"/\"xhigh\"/\"max\". Applied to Claude " +
-          "(--effort), Codex, Antigravity (low/medium/high), and Copilot (--reasoning-effort). OpenCode, Cursor and Vibe reject this argument: " +
-          "OpenCode has no effort parameter, Cursor folds effort into the model id (for example grok-4.7-high), " +
-          "and Vibe sets thinking per model alias in its own config. " +
-          "Overridable unless the agent config pins it.",
+        "Reasoning effort, overridable unless pinned by the agent. OpenCode v2 accepts a listed model variant. " +
+          "Vibe accepts a roster thinkingLevels value at spawn only. Cursor uses model IDs. " +
+          "Claude, Codex and Copilot use model-supported levels. Antigravity accepts low, medium or high.",
       ),
       backend: z.enum(BACKENDS).optional().describe("Overrides the agent config's backend"),
       name: z.string().optional().describe("Optional explicit name; otherwise a memorable name (mathematician, philosopher, or Greek myth figure) is assigned"),
@@ -109,8 +107,8 @@ export const TOOL_CATALOG: readonly ToolDefinition[] = [
         "needs_approval always pings.",
       ),
       effort: z.string().optional().describe(
-        "Reasoning effort for this turn (Codex, Antigravity and Copilot per-turn; Claude only when the session must cold-start). " +
-          "OpenCode, Cursor and Vibe reject it. Defaults to the value used at spawn.",
+        "Defaults to the last effort. OpenCode v2 can switch variants, which may invalidate the provider prompt cache. " +
+          "Vibe fixes effort at spawn. Cursor uses model IDs. Claude changes on cold start only. Codex, Antigravity and Copilot apply per turn.",
       ),
       timeout: z.number().int().positive().optional().describe(
         "Turn cap in seconds for this resume. Overrides the agent config. Echoed back as timeout_seconds.",
@@ -264,8 +262,8 @@ export const TOOL_CATALOG: readonly ToolDefinition[] = [
       "the concurrency cap, per-backend/per-model pool state, the number of active agents, and how many spawns " +
       "are waiting for a slot. " +
       "With `live` (on by default when one `backend` is named), adds a `live` section from the backend's own API. " +
-      "OpenCode >= 2: every model the server can run (context, max output, USD cost per million tokens), its default " +
-      "model, OpenCode Go rolling/weekly/monthly usage and workspace budgets. Codex: the model catalog (reasoning " +
+      "OpenCode >= 2: every model the server can run (variants, context, max output, USD cost per million tokens), its default " +
+      "model, OpenCode Go rolling/weekly/monthly usage and workspace budgets. Vibe reports thinking levels from its last CLI export. Codex: the model catalog (reasoning " +
       "efforts, default), the ChatGPT plan's rate-limit windows and credits, and recent account token totals; agent " +
       "configs whose env sets another CODEX_HOME get that account's limits and totals under `accounts`. Usage " +
       "windows report `percent_used`, `remaining_percent` and `resets_at`. `roster_not_offered` lists roster entries " +

@@ -946,23 +946,22 @@ test("a Codex resume past the idle limit is refused unless the caller opts in", 
   assert.match(String(resumed["warning"]), /no prompt cache/);
 });
 
-test("OpenCode and Cursor reject effort instead of ignoring it", async () => {
-  for (const backend of ["opencode", "cursor"] as const) {
-    const adapter = new FakeAdapter(backend);
-    const supervisor = new Supervisor({
-      registry: testRegistry(
-        [codexAgentConfig({ name: backend, backend, model: "model-a" })],
-        { [backend]: [{ name: "model-a" }] },
-      ),
-      adapters: new AdapterRegistry([adapter]),
-      cwd: "/work",
-    });
-    await assert.rejects(
-      supervisor.spawnAgent({ agent: backend, prompt: "go", description: "effort", effort: "xhigh" }),
-      /does not honor effort/,
-    );
-    assert.equal(adapter.spawnRequests.length, 0);
-  }
+test("Cursor rejects effort instead of ignoring it", async () => {
+  const backend = "cursor";
+  const adapter = new FakeAdapter(backend);
+  const supervisor = new Supervisor({
+    registry: testRegistry(
+      [codexAgentConfig({ name: backend, backend, model: "model-a" })],
+      { [backend]: [{ name: "model-a" }] },
+    ),
+    adapters: new AdapterRegistry([adapter]),
+    cwd: "/work",
+  });
+  await assert.rejects(
+    supervisor.spawnAgent({ agent: backend, prompt: "go", description: "effort", effort: "xhigh" }),
+    /does not honor effort/,
+  );
+  assert.equal(adapter.spawnRequests.length, 0);
 });
 
 test("spawn waits for a free concurrency slot instead of failing", async () => {
@@ -1577,4 +1576,25 @@ test("a non-fatal error the turn recovers from is dropped on success; one that p
   assert.equal(await run({ code: "OPENCODE_RATE_LIMITED" }, "completed"), undefined, "a retried rate limit is not the outcome");
   assert.equal(await run({ code: "ANTIGRAVITY_PERMISSION_DENIED", persists: true }, "completed"), "ANTIGRAVITY_PERMISSION_DENIED");
   assert.equal(await run({ code: "OPENCODE_PROVIDER_ERROR" }, "failed"), "OPENCODE_PROVIDER_ERROR");
+});
+
+test("OpenCode queued messages retain effort and a change warns about provider cache reuse", async () => {
+  const adapter = new FakeAdapter("opencode");
+  const model = "anthropic/test";
+  const supervisor = new Supervisor({
+    registry: testRegistry([codexAgentConfig({ name: "oc", backend: "opencode", model })],
+      { opencode: [{ name: model, defaultEffort: "low" }] }),
+    adapters: new AdapterRegistry([adapter]), cwd: "/work",
+  });
+  const spawned = await supervisor.spawnAgent({ agent: "oc", description: "test", prompt: "go", effort: "high", run_in_background: true });
+  const agent = String(spawned.agent_id);
+  await supervisor.sendMessage({ agent, prompt: "queued", run_in_background: true });
+  adapter.emit(agent, "turn.completed", { turnId: "first", status: "completed" });
+  await waitUntil(() => adapter.resumeRequests.length === 1);
+  assert.equal(adapter.resumeRequests[0]?.reasoningEffort, "high");
+  adapter.emit(agent, "turn.completed", { turnId: "second", status: "completed" });
+  await waitUntil(() => supervisor.listAgents().some(row => row.state === "completed"));
+  const changed = await supervisor.sendMessage({ agent, prompt: "next", effort: "low", run_in_background: true });
+  assert.match(String(changed.warning), /Claude.*cache/);
+  assert.equal(changed.effort, "low");
 });
