@@ -35,3 +35,17 @@ test("dependency context shares one budget, selects fields and preserves source 
   assert.doesNotMatch(context, /duplicate|omit this/);
   assert.equal(dependencyContext([]), "");
 });
+
+import { mkdir } from "node:fs/promises";
+import { contextTools } from "../src/context-tools.js";
+test("context guidance respects checkout boundaries, executables and RTK hooks", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "context-"));
+  await mkdir(join(dir, ".codegraph"));
+  for (const binary of ["rtk", "codegraph"]) await writeFile(join(dir, binary), "", { mode: 0o700 });
+  assert.match(contextTools(dir, dir, "hook"), /codegraph explore.*\nRTK already/);
+  const other = join(dir, "other");
+  await mkdir(other);
+  await writeFile(join(other, ".git"), "gitdir: elsewhere");
+  assert.equal(contextTools(other, dir, "off"), "");
+  assert.equal(contextTools(other, "", "hook"), "");
+});

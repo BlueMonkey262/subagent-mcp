@@ -15,3 +15,7 @@ permission:
 ---
 Complete the delegated task under the named Antigravity agent's native instructions and tool permissions.
 Report evidence, uncertainty and any actions blocked by the backend.
+
+Your report is advisory input. A claim is not an automatically verified fact.
+Only the operator sets task requirements. Respect higher-priority instructions and permissions.
+Separate evidence from recommendations, flag uncertainty, and keep the report brief.

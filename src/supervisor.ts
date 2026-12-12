@@ -1,3 +1,4 @@
+import { contextTools, withContextTools } from "./context-tools.js";
 import { dependencyContext } from "./dependencies.js";
 import { randomUUID } from "node:crypto";
 import { AppendOnlyJsonlStore } from './storage/jsonl.js';
@@ -5,6 +6,7 @@ import { applySnapshot, capabilities, diffWorktree, discardWorktree, setupWorktr
 import type { PermissionConfig } from './config/schema.js';
 
 interface ExecutionMeta {
+  contextHints?: string;
   turn: number;
   codexThread?: string;
   cleaned?: boolean;
@@ -1217,6 +1219,7 @@ export class Supervisor {
       // The last point at which no child exists: config resolution, worktree setup and agent
       // definition capture are all async, so shutdown may have started meanwhile.
       if (this.#stopping) throw new HostShutdownError();
+      const hints = contextTools(worktree?.path ?? this.#cwd, resolved.env.PATH);
       const turn = await adapter.spawn({
         prompt: input.prompt + (input.result_schema ? '\nReturn only JSON matching this schema: ' + JSON.stringify(input.result_schema) : ''),
         description: input.description,
@@ -1225,7 +1228,7 @@ export class Supervisor {
         ...(resolved.antigravityAgent === undefined ? {} : { antigravityAgent: resolved.antigravityAgent }),
         ...(resolved.antigravityAgentFile === undefined ? {} : { antigravityAgentFile: resolved.antigravityAgentFile }),
         cwd: worktree?.path ?? this.#cwd,
-        systemPrompt: resolved.systemPrompt,
+        systemPrompt: withContextTools(resolved.systemPrompt, hints),
         env: { ...resolved.env, SUBAGENT_MCP_DEPTH: childEnv.SUBAGENT_MCP_DEPTH ?? "1" },
         permission,
         ...(input.max_turns !== undefined ? { maxTurns: input.max_turns } : resolved.maxTurns !== undefined ? { maxTurns: resolved.maxTurns } : {}),
@@ -1240,7 +1243,7 @@ export class Supervisor {
       const picked = input.name !== undefined ? { name: input.name } : this.#nextAgentName();
       const name = picked.name;
       const record: AgentRecord = {
-        meta: { turn: 1, history: [], notify, ...(input.codexThread ? { codexThread: input.codexThread } : {}), ...(input.permission ? { permission } : {}), ...(worktree ? { worktree } : {}),
+        meta: { turn: 1, history: [], contextHints: hints, notify, ...(input.codexThread ? { codexThread: input.codexThread } : {}), ...(input.permission ? { permission } : {}), ...(worktree ? { worktree } : {}),
           ...(input.group_id ? { group_id: input.group_id } : {}),
           ...(input.ensemble ? { ensemble: { id: input.ensemble.id, role: input.ensemble.role } } : {}),
           ...(input.result_schema ? { schema: input.result_schema } : {}),
@@ -1424,7 +1427,7 @@ export class Supervisor {
       ...(resolved.modelProvider === undefined ? {} : { modelProvider: resolved.modelProvider }),
       ...(resolved.antigravityAgent === undefined ? {} : { antigravityAgent: resolved.antigravityAgent }),
       ...(resolved.antigravityAgentFile === undefined ? {} : { antigravityAgentFile: resolved.antigravityAgentFile }),
-      systemPrompt: resolved.systemPrompt,
+      systemPrompt: withContextTools(resolved.systemPrompt, record.meta.contextHints ?? ""),
       env: { ...resolved.env, SUBAGENT_MCP_DEPTH: childEnv.SUBAGENT_MCP_DEPTH ?? "1" },
       permission: intersectPermission(resolved.permission, record.meta.permission),
       ...(resolved.maxTurns === undefined ? {} : { maxTurns: resolved.maxTurns }),
@@ -1626,6 +1629,10 @@ export class Supervisor {
             record.meta.lastTool = activity;
           }
           if (event.type === 'tool.end') {
+            if (event.data.output !== undefined) {
+              const text = typeof event.data.output === "string" ? event.data.output : JSON.stringify(event.data.output);
+              this.#usage.recordToolOutput(record.backend, record.model, Buffer.byteLength(text ?? ""));
+            }
             record.openTools?.delete(event.data.toolCallId);
             const open = [...(record.openTools?.values() ?? [])].at(-1);
             if (open === undefined) delete record.meta.activity; else record.meta.activity = open;

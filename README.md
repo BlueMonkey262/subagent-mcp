@@ -832,3 +832,14 @@ allow approval decisions. The interactive parent and companion use owner access.
 The bar and wait clients use observer access. Processes with unrestricted access to the
 same OS account can read owner credentials. Use separate OS accounts for mutually
 untrusted workloads.
+
+### Context tools
+
+The initial instructions recommend CodeGraph in indexed checkouts only. The bridge checks
+each worktree separately and never indexes it. It suggests the CLI when executable and the
+MCP tool when available to the backend. RTK guidance is enabled when `rtk` is executable.
+Set `SUBAGENT_MCP_RTK=hook` for automatic command rewriting or `off` to omit that advice.
+This is guidance, not command rewriting by the bridge. Agent examples contain a shorter
+reporting contract. Existing custom agent files remain unchanged.
+Usage totals include `toolOutputBytes` for observed tool outputs, alongside backend token
+counters. Some backends omit tool contents or report only summaries.
