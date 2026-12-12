@@ -1,3 +1,4 @@
+import { initialPrompt } from "../../prompt-policy.js";
 import { backendEnvironment } from "../environment.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { execFile, spawn as nodeSpawn, type ChildProcessWithoutNullStreams } from "node:child_process";
@@ -179,7 +180,7 @@ export class OpenCodeAdapter implements BackendAdapter {
     this.#sessions.set(sessionId, session);
     this.#emit(sessionId, "thread.started", { threadId: sessionId, turnId: session.turnId });
     session.pumpDone = this.#pump(baseUrl, sessionId, session);
-    await this.#sendPrompt(baseUrl, sessionId, session, request.model, request.prompt, request.timeoutMs);
+    await this.#sendPrompt(baseUrl, sessionId, session, request.model, initialPrompt(request), request.timeoutMs);
     return { agentId: sessionId, turnId: session.turnId, backend: this.backend };
   }
 

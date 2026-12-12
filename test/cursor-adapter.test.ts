@@ -83,6 +83,9 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 4_000): Promise<v
 }
 
 test("buildCursorArguments is one turn per process, maps permission to force/plan, and resumes", () => {
+  const first = { prompt: "work", systemPrompt: "brief report", model: "auto", cwd: "/work", permission: allow };
+  assert.match(buildCursorArguments(first).at(-1)!, /brief report[\s\S]*work/);
+  assert.equal(buildCursorArguments(first, "session").at(-1), "work");
   const forced = buildCursorArguments({ prompt: "do it", model: "auto", cwd: "/work", permission: allow });
   assert.deepEqual(forced, [
     "-p", "--output-format", "stream-json", "--trust", "--sandbox", "enabled",

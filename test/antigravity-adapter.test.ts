@@ -129,6 +129,7 @@ test("persistent process normalizes events and warm-resumes the same conversatio
     assert.equal(invocationData.cwd, cwd);
     assert.equal(invocationData.customEnv, "propagated");
     assert.ok(invocationData.argv.includes("--agent"));
+    assert.match(await readFile(transcript, "utf8"), /real system prompt.*FIRST/);
     assert.equal((await readFile(transcript, "utf8")).trim().split("\n").length, 2);
   } finally {
     await adapter.closeAll();

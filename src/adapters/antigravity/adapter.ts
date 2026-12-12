@@ -1,3 +1,4 @@
+import { initialPrompt } from "../../prompt-policy.js";
 import { backendEnvironment } from "../environment.js";
 import { randomUUID } from "node:crypto";
 import { spawn as nodeSpawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
@@ -129,7 +130,7 @@ export class AntigravityAdapter implements BackendAdapter {
     const turnId = randomUUID();
     const session = this.#launch(request, turnId);
     const agentId = await session.ready.promise;
-    await this.#sendUserTurn(session, request.prompt, turnId, request.timeoutMs);
+    await this.#sendUserTurn(session, initialPrompt(request), turnId, request.timeoutMs);
     return { agentId, turnId, backend: this.backend };
   }
 

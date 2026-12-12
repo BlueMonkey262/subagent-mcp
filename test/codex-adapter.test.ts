@@ -203,7 +203,8 @@ test("accountOf names a non-default CODEX_HOME, and providerInfo queries that ho
 test("spawn() sends reasoningEffort on turn/start when provided", async () => {
   const server = fakeCodexServer();
   const adapter = new CodexAdapter({ spawnProcess: () => server.child, initTimeoutMs: 2_000 });
-  await adapter.spawn(spawnRequest({ reasoningEffort: "xhigh" }));
+  await adapter.spawn(spawnRequest({ reasoningEffort: "xhigh", systemPrompt: "brief report" }));
+  assert.match(JSON.stringify(server.received["turn/start"]), /brief report.*do the thing/);
   assert.equal(server.received["turn/start"]?.length, 1);
   assert.equal(server.received["turn/start"]?.[0]?.reasoningEffort, "xhigh");
 });

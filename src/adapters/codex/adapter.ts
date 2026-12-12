@@ -1,3 +1,4 @@
+import { initialPrompt } from "../../prompt-policy.js";
 import { backendEnvironment } from "../environment.js";
 import { spawn as nodeSpawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
 import { homedir } from "node:os";
@@ -159,7 +160,7 @@ export class CodexAdapter implements BackendAdapter {
     this.#sessions.set(threadId, session);
     this.#launches.delete(session);
     this.#emit(session, "thread.started", { threadId });
-    await this.#startTurn(session, request.prompt, request.timeoutMs, request.reasoningEffort);
+    await this.#startTurn(session, initialPrompt(request), request.timeoutMs, request.reasoningEffort);
     return { agentId: threadId, turnId: requireString(session.currentTurn.id, "turn id"), backend: this.backend };
   }
 

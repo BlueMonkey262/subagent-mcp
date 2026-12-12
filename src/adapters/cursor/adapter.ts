@@ -1,3 +1,4 @@
+import { initialPrompt } from "../../prompt-policy.js";
 import { backendEnvironment } from "../environment.js";
 import { randomUUID } from "node:crypto";
 import { spawn as nodeSpawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
@@ -590,7 +591,7 @@ export class CursorAdapter implements BackendAdapter {
 }
 
 export function buildCursorArguments(
-  request: Pick<SpawnRequest, "prompt" | "model" | "cwd" | "permission">,
+  request: Pick<SpawnRequest, "prompt" | "model" | "cwd" | "permission"> & { systemPrompt?: string },
   resumeId?: string,
 ): string[] {
   if (typeof request.model !== "string" || request.model.trim() === "") {
@@ -614,7 +615,7 @@ export function buildCursorArguments(
   } else {
     args.push("--mode", "plan");
   }
-  args.push(request.prompt);
+  args.push(resumeId === undefined ? initialPrompt(request) : request.prompt);
   return args;
 }
 
