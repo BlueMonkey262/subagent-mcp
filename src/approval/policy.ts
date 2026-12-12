@@ -156,7 +156,7 @@ function globMatches(pattern: string, value: string, pathLike: boolean): boolean
 }
 
 function isWriteLike(toolName: string): boolean {
-  return /^(?:Write|Edit|MultiEdit|NotebookEdit|apply_patch|file_change)$/i.test(toolName);
+  return /^(?:Write|Edit|MultiEdit|NotebookEdit|apply_patch|file_?change)$/i.test(toolName);
 }
 
 function requestPaths(request: ApprovalRequest): string[] {

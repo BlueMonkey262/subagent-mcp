@@ -41,6 +41,14 @@ test("hard-risk heuristics escalate sudo, destructive commands, network, and sen
   }
 });
 
+test("Codex file changes require inspectable workspace targets even under a broad grant", () => {
+  const policy: PermissionConfig = { ...escalation, allow: ["fileChange"], default: "allow" };
+  for (const paths of [[], ["src/local.ts", "../outside"]]) {
+    const change = request({ toolName: "fileChange", input: {}, command: undefined, paths });
+    assert.equal(evaluateApprovalPolicy(change, policy).decision, "escalate");
+  }
+});
+
 test("workspace writes respect defaults and explicit grants", () => {
   const write = request({ toolName: "Write", command: undefined, input: { file_path: "src/new.ts" } });
   assert.equal(evaluateApprovalPolicy(write, escalation).decision, "escalate");
