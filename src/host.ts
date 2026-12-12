@@ -1465,12 +1465,19 @@ async function waitForHost(socketPath: string): Promise<HostClient> {
   );
 }
 
+const gitObjectId = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
 const savedTask = z.strictObject({
   id: z.string().min(1), created_at: z.iso.datetime(), updated_at: z.iso.datetime().optional(),
   state: z.enum(["queued", "starting", "completed", "blocked", "interrupted"]),
   input: z.strictObject({
     ...TOOL_CATALOG.find(tool => tool.name === "spawn_agent")!.inputSchema,
     codexThread: z.guid().optional(),
+    // EnsembleManager supplies these privately. They must survive queue persistence
+    // without becoming accepted fields in the public spawn_agent schema.
+    ensemble: z.strictObject({ id: z.string().min(1), role: z.string().min(1) }).optional(),
+    worktree_snapshot: z.strictObject({
+      commit: gitObjectId, base: gitObjectId, dirty: z.boolean(), submodules: z.boolean().optional(),
+    }).optional(),
   }),
   dependencies: z.array(z.strictObject({ agent: z.string().min(1), turn: z.number().int().positive() })),
   start_at: z.iso.datetime().optional(), notify: z.enum(["always", "never", "on_failure"]).optional(),

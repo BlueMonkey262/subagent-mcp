@@ -255,3 +255,25 @@ test('structured payloads appear once by default and raw history remains availab
   assert.equal(raw.result, finalText);
   assert.equal(raw.turns[0].result, finalText);
 });
+
+test('private snapshot reader accepts queued and settled ensemble members and validates their Git references', async () => {
+  const { readSnapshot } = await import('../src/host.js');
+  const { supervisor, adapter } = fixture();
+  const path = join(await mkdtemp(join(tmpdir(), 'ensemble-state-')), 'sessions.json');
+  supervisor.enablePersistence(path);
+  const id = String((await supervisor.spawnAgent(spawn)).agent_id);
+  const ensemble = { id: 'ens-0123abcd', role: 'followup' };
+  const worktree_snapshot = { base: 'a'.repeat(40), commit: 'b'.repeat(40), dirty: true };
+  const task = await supervisor.spawnAgent({ ...spawn, depends_on: [id], isolation: 'worktree', ensemble, worktree_snapshot });
+  await supervisor.flushSnapshot();
+  const queued = await readSnapshot(path);
+  assert.deepEqual(queued.pending[0]?.input.ensemble, ensemble);
+  assert.deepEqual(queued.pending[0]?.input.worktree_snapshot, worktree_snapshot);
+  await supervisor.stopAgents([String(task.task_id)]);
+  await adapter.interrupt(id);
+  await supervisor.waitForAgents([id]);
+  await supervisor.flushSnapshot();
+  assert.equal((await readSnapshot(path)).pending[0]?.state, 'interrupted');
+  await writeFile(path, (await readFile(path, 'utf8')).replace(worktree_snapshot.commit, 'invalid'));
+  await assert.rejects(readSnapshot(path));
+});
