@@ -252,6 +252,8 @@ test('structured payloads appear once by default and raw history remains availab
   assert.equal(wire.split(blob).length, 2);
   assert.ok(wire.length < 12_000);
   const raw = supervisor.getAgentResult(id, 1, 0, 25, { raw: true, fullHistory: true }) as any;
+  assert.equal(raw.backend, "claude");
+  assert.equal(raw.model, "fake");
   assert.equal(raw.result, finalText);
   assert.equal(raw.turns[0].result, finalText);
 });

@@ -852,7 +852,10 @@ export class Supervisor {
     const current = this.#result(record);
     const selected = turn === undefined ? current : record.meta.history.find(item => item.turn === turn);
     if (!selected) throw new SupervisorError(`No result for turn ${turn}`);
-    const payload = { ...selected };
+    const payload: Record<string, unknown> = {
+      backend: record.backend, model: record.model, worktree: record.meta.worktree,
+      filesystem_boundary_enforced: false, ...selected,
+    };
     if (options.raw) delete payload.structured_result;
     else if (payload.structured_result !== undefined) delete payload.result;
     return {

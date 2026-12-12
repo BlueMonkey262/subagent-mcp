@@ -53,3 +53,12 @@ test("context guidance respects checkout boundaries, executables and RTK hooks",
   assert.equal(contextTools(other, dir, "off"), "");
   assert.equal(contextTools(other, "", "hook"), "");
 });
+
+test("small dependency budgets keep complete short answers before reserving truncation markers", () => {
+  const rows = Array.from({ length: 10 }, (_, i) => ({ agent_id: "a" + i, turn: 1, result: "OK" }));
+  const full = dependencyContext(rows, 512);
+  assert.equal(full, dependencyContext(rows));
+  const partial = dependencyContext(rows.map(row => ({ ...row, result: "x".repeat(200) })), 512);
+  assert.ok(partial.length <= 512);
+  for (const row of rows) assert.ok(partial.includes(row.agent_id));
+});
