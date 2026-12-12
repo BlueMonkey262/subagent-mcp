@@ -1,3 +1,4 @@
+import { hostCredential } from "../src/host.js";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
@@ -389,7 +390,7 @@ test("a timed-out ping write drops the stalled session and requeues the ping", {
   let late: HostClient | undefined;
   try {
     await healthy.call("attach_session");
-    raw.write(`${JSON.stringify({ id: 1, method: "attach_session" })}\n`);
+    raw.write(`${JSON.stringify({ id: 1, token: await hostCredential(paths.socketPath, "owner"), method: "attach_session" })}\n`);
     await waitUntil(() => endpoint.attached === 2);
     // Stop reading so a multi-megabyte ping cannot finish writing within the timeout.
     raw.pause();
@@ -1221,4 +1222,24 @@ test("shutdown writes the final snapshot before removing the socket, pid, and lo
     await stopDaemon(cwd);
     await rm(cwd, { recursive: true, force: true });
   }
+});
+
+test("socket rejects unknown credentials and separates observer, delegate and approver", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "host-roles-"));
+  const supervisor = new Supervisor({ registry: registry(), adapters: new AdapterRegistry([new FakeAdapter("codex")]), cwd });
+  const { socketPath } = hostPaths(cwd);
+  const server = await serveHost({ socketPath, supervisor });
+  try {
+    const invalid = await HostClient.connect(socketPath, 1000, "owner", "invalid");
+    await assert.rejects(invalid.call("hello"), /authorization denied/);
+    invalid.close();
+    for (const role of ["observe", "approve", "delegate"] as const) {
+      const client = await HostClient.connect(socketPath, 1000, role);
+      await client.call("hello");
+      await assert.rejects(client.call("shutdown"), /authorization denied/);
+      if (role !== "delegate") await assert.rejects(client.call("spawn_agent"), /authorization denied/);
+      if (role !== "approve") await assert.rejects(client.call("resolve_approval"), /authorization denied/);
+      client.close();
+    }
+  } finally { await server.close(); }
 });

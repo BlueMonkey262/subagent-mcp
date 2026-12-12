@@ -2,11 +2,11 @@ import { buildDashboard } from "./dashboard.js";
 import { deliverCodexPing } from "./codex-notify.js";
 import { catalogJson, validateToolInput } from "./tool-catalog.js";
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes, createHmac } from "node:crypto";
 import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
-import { tmpdir } from "node:os";
+
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -38,7 +38,7 @@ import { TOOL_CATALOG } from "./tool-catalog.js";
 import { checkForUpdate } from "./update-check.js";
 import { UsageLedger } from "./usage.js";
 
-export const HOST_PROTOCOL = 2;
+export const HOST_PROTOCOL = 3;
 
 /** A fingerprint of compiled code: a hash of the `.js` files, and when the newest of them was written. */
 export interface BuildInfo {
@@ -212,7 +212,7 @@ export function hostPaths(cwd: string): HostPaths {
   // host's process.cwd() reports the resolved path, so the client must hash the same string.
   const hash = createHash("sha256").update(canonicalPath(cwd)).digest("hex").slice(0, 16);
   return {
-    socketPath: join(tmpdir(), `subagent-mcp-${hash}.sock`),
+    socketPath: join("/tmp", `subagent-mcp-${process.getuid!()}`, `${hash}.sock`),
     directory,
     pidPath: join(directory, "host.json"),
     snapshotPath: join(directory, "sessions.json"),
@@ -228,6 +228,25 @@ function canonicalPath(path: string): string {
   } catch {
     return resolve(path);
   }
+}
+
+export type HostRole = "owner" | "observe" | "approve" | "delegate";
+const observation = new Set(["hello", "tool_catalog", "list_agents", "get_dashboard", "get_agent_events",
+  "get_agent_result", "get_agent_diff", "get_ensemble", "wait_for_agents", "list_models", "list_agent_configs"]);
+
+function roleKey(secret: string, role: HostRole): string {
+  return createHmac("sha256", secret).update(role).digest("hex");
+}
+
+export async function hostCredential(socketPath: string, role: HostRole): Promise<string> {
+  return roleKey(await readFile(socketPath + ".key", "utf8"), role);
+}
+
+function permits(role: HostRole, method: string): boolean {
+  if (role === "owner" || observation.has(method)) return true;
+  if (role === "approve") return method === "resolve_approval";
+  return role === "delegate" && ["spawn_agent", "send_message", "start_ensemble",
+    "codex_spawn_agent", "codex_send_message", "codex_start_ensemble"].includes(method);
 }
 
 export interface RunningHost {
@@ -255,6 +274,12 @@ export async function serveHost(options: {
   /** Bound on one ping write, exposed so tests can exercise a stalled peer quickly. */
   readonly sendTimeoutMs?: number;
 }): Promise<RunningHost> {
+  if (dirname(options.socketPath) !== join("/tmp", `subagent-mcp-${process.getuid!()}`)) {
+    throw new Error("Use hostPaths(cwd).socketPath for the private host socket");
+  }
+  await privateDirectory(dirname(options.socketPath));
+  const secret = randomBytes(32).toString("hex");
+  const roles = new Map((["owner", "observe", "approve", "delegate"] as const).map(role => [roleKey(secret, role), role]));
   const sockets = new Set<Socket>();
   const attached = new Set<Socket>();
   let shuttingDown = false;
@@ -331,6 +356,7 @@ export async function serveHost(options: {
     return { attached: true, delivered, attached_sessions: attached.size };
   };
   const server: Server = createServer((socket) => {
+    let role: HostRole | undefined;
     sockets.add(socket);
     options.onClients?.(sockets.size);
     const buffer = { text: "" };
@@ -348,6 +374,12 @@ export async function serveHost(options: {
           shuttingDown = true;
           options.onShutdown?.();
         }, {
+          authorize: (token, method) => {
+            const requested = typeof token === "string" ? roles.get(token) : undefined;
+            if (!requested || (role && requested !== role)) return false;
+            role = requested;
+            return permits(role, method);
+          },
           clients: () => sockets.size,
           attached: () => attached.size,
           attach: () => attach(socket),
@@ -372,6 +404,16 @@ export async function serveHost(options: {
       resolve();
     });
   });
+  const keyPath = options.socketPath + ".key";
+  const temporary = keyPath + "." + process.pid;
+  try {
+    await chmod(options.socketPath, 0o600);
+    await writeFile(temporary, secret, { mode: 0o600, flag: "wx" });
+    await rename(temporary, keyPath);
+  } catch (error) {
+    server.close();
+    throw error;
+  }
   return {
     get clients() {
       return sockets.size;
@@ -399,13 +441,16 @@ export async function serveHost(options: {
 /** Attach to the project host, starting one if this working directory does not already have one. */
 export async function connectHost(options: {
   readonly cwd: string;
+  readonly observeOnly?: boolean;
   readonly agentsDirectory: string;
   readonly modelsFile: string;
   readonly modelsFileChecked?: readonly string[];
   readonly scriptPath: string;
 }): Promise<HostClient> {
   const paths = hostPaths(options.cwd);
+  if (options.observeOnly) return HostClient.connect(paths.socketPath, 1000, "observe");
   await privateDirectory(paths.directory);
+  await privateDirectory(dirname(paths.socketPath));
   const existing = await connectCompatibleHost(paths.socketPath);
   if (existing.client !== undefined) {
     if (existing.pid !== undefined) await refreshLockForOwner(paths.lockPath, existing.pid);
@@ -732,6 +777,7 @@ export async function runHost(): Promise<void> {
   const modelsFileChecked = parseModelsFileChecked(process.env[MODELS_FILE_CHECKED_ENV]) ?? models.checked;
   const paths = hostPaths(cwd);
   await privateDirectory(paths.directory);
+  await privateDirectory(dirname(paths.socketPath));
 
   const firstProbe = await probeHost(paths.socketPath);
   if (firstProbe.state === "live") {
@@ -952,7 +998,8 @@ export class HostClient {
     return this.#closed;
   }
 
-  static connect(socketPath: string, timeoutMs = 5_000): Promise<HostClient> {
+  static async connect(socketPath: string, timeoutMs = 5_000, role: HostRole = "owner", token?: string): Promise<HostClient> {
+    const credential = token ?? await hostCredential(socketPath, role);
     return new Promise((resolve, reject) => {
       const socket = createConnection(socketPath);
       const timer = setTimeout(() => {
@@ -967,13 +1014,13 @@ export class HostClient {
       socket.once("connect", () => {
         clearTimeout(timer);
         socket.removeAllListeners("error");
-        resolve(new HostClient(socket));
+        resolve(new HostClient(socket, credential));
       });
       socket.once("error", (error) => fail(error));
     });
   }
 
-  private constructor(socket: Socket) {
+  private constructor(socket: Socket, private readonly credential: string) {
     this.#socket = socket;
     socket.setEncoding("utf8");
     socket.on("data", (chunk: string) => this.#onData(chunk));
@@ -1003,7 +1050,7 @@ export class HostClient {
         timer.unref();
       }
     });
-    this.#socket.write(`${JSON.stringify({ id, method, ...(params === undefined ? {} : { params }) })}\n`);
+    this.#socket.write(`${JSON.stringify({ id, method, token: this.credential, ...(params === undefined ? {} : { params }) })}\n`);
     return response;
   }
 
@@ -1080,6 +1127,10 @@ async function handleLine(
   }
   const id = request["id"];
   const method = request["method"];
+  if (!context.authorize(request.token, method)) {
+    socket.write(JSON.stringify({ id, error: { message: "Host authorization denied", code: "FORBIDDEN" } }) + "\n");
+    return;
+  }
   if (method !== "hello" && method !== "shutdown" && context.shuttingDown()) {
     socket.write(`${JSON.stringify({ id, error: { message: "subagent-mcp host is shutting down", code: "HOST_SHUTTING_DOWN" } })}\n`);
     return;
@@ -1103,6 +1154,7 @@ async function handleLine(
 const HOST_BUILD = buildInfo();
 
 interface DispatchContext {
+  readonly authorize: (token: unknown, method: string) => boolean;
   /** Raw clients currently connected to this host, including probes. */
   readonly clients: () => number;
   /** Clients that completed the explicit attach_session handshake. */

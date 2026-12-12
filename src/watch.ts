@@ -266,5 +266,5 @@ async function fromLog(options: WaitOptions): Promise<number> {
 }
 
 async function connectExisting(cwd: string): Promise<WaitHost | undefined> {
-  return HostClient.connect(hostPaths(cwd).socketPath, 1_000).catch(() => undefined);
+  return HostClient.connect(hostPaths(cwd).socketPath, 1_000, "observe").catch(() => undefined);
 }

@@ -822,3 +822,13 @@ Scheduled dependencies share a 12,000-character budget, configurable with
 `dependency_max_chars` (512–100,000). Use `dependency_fields` to select structured fields.
 Truncated entries include source references. When even references cannot fit, the prompt
 reports how many results were omitted.
+
+### Host access
+
+The host uses a per-user private socket directory, mode 0600 sockets and a rotating
+per-host secret. Clients authenticate each request. Observer credentials allow reads,
+delegate credentials additionally allow delegation, and approver credentials additionally
+allow approval decisions. The interactive parent and companion use owner access.
+The bar and wait clients use observer access. Processes with unrestricted access to the
+same OS account can read owner credentials. Use separate OS accounts for mutually
+untrusted workloads.
