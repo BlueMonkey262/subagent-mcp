@@ -214,3 +214,14 @@ test('parallel and scheduled spawns reserve explicit names before yielding', asy
   await supervisor.stopAgents([String(later.agent_id)]);
   await supervisor.spawnAgent({ ...spawn, name: 'Later' });
 });
+
+test('simultaneous resumes acquire only one slot and launch only one turn', async () => {
+  const { supervisor, adapter } = fixture();
+  const agent = String((await supervisor.spawnAgent(spawn)).agent_id);
+  await supervisor.stopAgent(agent);
+  const send = () => supervisor.sendMessage({ agent, prompt: 'continue', run_in_background: true });
+  const outcomes = await Promise.allSettled([send(), send()]);
+  assert.equal(outcomes.filter(x => x.status === 'fulfilled').length, 1);
+  assert.equal(adapter.resumeRequests.length, 1);
+  await supervisor.stopAgent(agent);
+});

@@ -130,6 +130,8 @@ const MAX_UNDELIVERED_PINGS = 100;
 export type ToolAgentState = "starting" | "running" | "needs_approval" | "completed" | "interrupted" | "failed";
 
 interface AgentRecord {
+  resuming?: { cancelled: boolean; launching: boolean; done: Promise<void> };
+  cleaning?: boolean;
   meta: ExecutionMeta;
   id: string;
   name: string;
@@ -819,9 +821,10 @@ export class Supervisor {
 
   async cleanupWorktree(agent: string) {
     const record = this.#requireRecord(agent);
-    if (['running','starting','needs_approval'].includes(record.state)) throw new SupervisorError('Agent is active');
+    if (record.resuming || record.cleaning || isActiveState(record.state)) throw new SupervisorError('Agent is active');
     if (!record.meta.worktree) throw new SupervisorError('Agent has no managed worktree');
-    await removeWorktree(record.meta.worktree);
+    record.cleaning = true;
+    try { await removeWorktree(record.meta.worktree); } finally { delete record.cleaning; }
     record.meta.cleaned = true;
     await this.#writeSnapshot();
     return { removed: true, branch: record.meta.worktree.branch };
@@ -1276,6 +1279,7 @@ export class Supervisor {
     this.#assertConfigValid();
     this.checkLiveness();
     const record = this.#requireRecord(input.agent);
+    if (record.resuming || record.cleaning) throw new SupervisorError(`Agent ${record.id} is already resuming or being cleaned up`);
     if (input.notify !== undefined) {
       record.meta.notify = resolveNotify(input.notify);
       record.updatedAt = new Date().toISOString();
@@ -1330,36 +1334,49 @@ export class Supervisor {
     else record.warning = warning;
     // The agent went terminal and released its slot; resuming it is active work
     // again, so re-count it. The call waits when the pool is full.
-    record.release = await this.#acquireCapacity(record.backend, record.model);
-    try { this.#assertModelAllowed(record.backend, record.model); } catch (error) { record.release(); throw error; }
-    const previousState = record.state;
-    const previousThread = record.meta.codexThread;
-    if (input.codexThread === undefined) delete record.meta.codexThread;
-    else record.meta.codexThread = input.codexThread;
-    record.state = "running";
-    record.timedOut = false;
-    this.#clearLastError(record);
-    record.detached = input.run_in_background === true;
-    delete record.result;
-    record.updatedAt = new Date().toISOString();
-    record.heartbeatAt = record.updatedAt;
-    record.staleProbes = 0;
-    delete record.staleSince;
-    if (!record.pumping) {
-      record.pumping = true;
-      this.#pump(record, adapter);
-    }
+    let finish!: () => void;
+    const transition = { cancelled: false, launching: false, done: new Promise<void>(resolve => { finish = resolve; }) };
+    record.resuming = transition;
     try {
-      await this.#deliverResume(record, adapter, input.prompt, input.effort ?? record.effort, input.timeout,
-        input.allow_agent_definition_change === true);
-    } catch (error) {
-      record.release();
-      record.state = previousState;
-      if (previousThread === undefined) delete record.meta.codexThread;
-      else record.meta.codexThread = previousThread;
+      record.release = await this.#acquireCapacity(record.backend, record.model);
+      if (transition.cancelled || this.#stopping) {
+        record.release();
+        throw new SupervisorError("Resume cancelled before launch");
+      }
+      transition.launching = true;
+      try { this.#assertModelAllowed(record.backend, record.model); } catch (error) { record.release(); throw error; }
+      const previousState = record.state;
+      const previousThread = record.meta.codexThread;
+      if (input.codexThread === undefined) delete record.meta.codexThread;
+      else record.meta.codexThread = input.codexThread;
+      record.state = "running";
+      record.timedOut = false;
+      this.#clearLastError(record);
+      record.detached = input.run_in_background === true;
+      delete record.result;
       record.updatedAt = new Date().toISOString();
-      void this.#writeSnapshot().catch(() => undefined);
-      throw error;
+      record.heartbeatAt = record.updatedAt;
+      record.staleProbes = 0;
+      delete record.staleSince;
+      if (!record.pumping) {
+        record.pumping = true;
+        this.#pump(record, adapter);
+      }
+      try {
+        await this.#deliverResume(record, adapter, input.prompt, input.effort ?? record.effort, input.timeout,
+          input.allow_agent_definition_change === true);
+      } catch (error) {
+        record.release();
+        record.state = previousState;
+        if (previousThread === undefined) delete record.meta.codexThread;
+        else record.meta.codexThread = previousThread;
+        record.updatedAt = new Date().toISOString();
+        void this.#writeSnapshot().catch(() => undefined);
+        throw error;
+      }
+    } finally {
+      delete record.resuming;
+      finish();
     }
     if (input.run_in_background !== true) {
       const settled = await this.#waitWithBudget(record, waitSeconds);
@@ -1467,6 +1484,10 @@ export class Supervisor {
 
   async stopAgent(agent: string): Promise<Readonly<Record<string, unknown>>> {
     const record = this.#requireRecord(agent);
+    if (record.resuming) {
+      if (!record.resuming.launching) record.resuming.cancelled = true;
+      else await record.resuming.done;
+    }
     if (record.state === "completed" || record.state === "interrupted" || record.state === "failed") {
       return this.#result(record);
     }
