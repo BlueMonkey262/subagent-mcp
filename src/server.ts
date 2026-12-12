@@ -22,6 +22,7 @@ async function main(): Promise<void> {
     await runHost();
     return;
   }
+  const nested = !!process.env.SUBAGENT_MCP_DEPTH;
   const cwd = process.cwd();
   const agentsDirectory = process.env.SUBAGENT_MCP_AGENTS_DIR ?? `${cwd}/.subagents`;
   const models = resolveModelsFile({ cwd });
@@ -70,7 +71,7 @@ async function main(): Promise<void> {
   server.server.setRequestHandler(ListToolsRequestSchema, async () => {
     await catalog.refresh();
     return {
-      tools: catalog.tools.map((tool) => ({
+      tools: catalog.tools.filter(tool => !nested || ["spawn_agent", "wait_for_agents", "get_agent_result", "get_agent_events"].includes(tool.name)).map((tool) => ({
         name: tool.name,
         ...(tool.title === undefined ? {} : { title: tool.title }),
         description: tool.name === "spawn_agent" && server.server.getClientVersion()?.name === "codex-mcp-client"
@@ -100,7 +101,7 @@ async function main(): Promise<void> {
         && typeof meta["threadId"] === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(meta["threadId"])
         ? meta["threadId"] : undefined;
       const value = local ? await restart(isRecord(input) && input["force"] === true)
-        : thread !== undefined && (name === "spawn_agent" || name === "send_message" || name === "start_ensemble")
+        : !nested && thread !== undefined && (name === "spawn_agent" || name === "send_message" || name === "start_ensemble")
           ? await callCodexHost(call, name, input, thread, tool.timeoutMs)
           : await call(name, input, tool.timeoutMs);
       return tool.format === "compact" ? toCompactContent(value) : toContent(value);
@@ -111,7 +112,7 @@ async function main(): Promise<void> {
 
   const transport = new StdioServerTransport();
   // Probes and non-Claude clients never attach; the queue is drained after initialize for Claude Code.
-  attachSessionAfterInitialize(server.server, host);
+  if (!nested) attachSessionAfterInitialize(server.server, host);
   await server.connect(transport);
 
   // The host process owns the agents. Exiting this proxy must not kill them.

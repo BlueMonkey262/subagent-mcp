@@ -278,6 +278,7 @@ export async function serveHost(options: {
     throw new Error("Use hostPaths(cwd).socketPath for the private host socket");
   }
   await privateDirectory(dirname(options.socketPath));
+  options.supervisor.setHostSocket(options.socketPath);
   const secret = randomBytes(32).toString("hex");
   const roles = new Map((["owner", "observe", "approve", "delegate"] as const).map(role => [roleKey(secret, role), role]));
   const sockets = new Set<Socket>();
@@ -356,7 +357,7 @@ export async function serveHost(options: {
     return { attached: true, delivered, attached_sessions: attached.size };
   };
   const server: Server = createServer((socket) => {
-    let role: HostRole | undefined;
+    let boundToken: string | undefined;
     sockets.add(socket);
     options.onClients?.(sockets.size);
     const buffer = { text: "" };
@@ -374,12 +375,14 @@ export async function serveHost(options: {
           shuttingDown = true;
           options.onShutdown?.();
         }, {
-          authorize: (token, method) => {
-            const requested = typeof token === "string" ? roles.get(token) : undefined;
-            if (!requested || (role && requested !== role)) return false;
-            role = requested;
-            return permits(role, method);
+          authorize: (token, method, params) => {
+            if (typeof token !== "string" || (boundToken && token !== boundToken)) return false;
+            const role = roles.get(token);
+            if (role ? !permits(role, method) : !options.supervisor.childAccess(token, method, params)) return false;
+            boundToken = token;
+            return true;
           },
+          parentId: () => boundToken && !roles.has(boundToken) ? options.supervisor.parentForToken(boundToken) : undefined,
           clients: () => sockets.size,
           attached: () => attached.size,
           attach: () => attach(socket),
@@ -448,6 +451,11 @@ export async function connectHost(options: {
   readonly scriptPath: string;
 }): Promise<HostClient> {
   const paths = hostPaths(options.cwd);
+  if (process.env.SUBAGENT_MCP_DEPTH) {
+    const { SUBAGENT_MCP_PARENT_SOCKET: socket, SUBAGENT_MCP_CHILD_TOKEN: token } = process.env;
+    if (!socket || !token) throw new Error("Nested client requires an authenticated delegation parent");
+    return HostClient.connect(socket, 5000, "delegate", token);
+  }
   if (options.observeOnly) return HostClient.connect(paths.socketPath, 1000, "observe");
   await privateDirectory(paths.directory);
   await privateDirectory(dirname(paths.socketPath));
@@ -860,6 +868,7 @@ export async function runHost(): Promise<void> {
       void task.finally(() => { notifierTasks.delete(task); notifierActivity = Date.now(); });
     },
   });
+  supervisor.setHostSocket(paths.socketPath);
   live.watch(() => {
     supervisor.setMaxConcurrent(live.maxConcurrent());
     supervisor.setStaleAgentMs(live.staleAgentMs());
@@ -1127,7 +1136,7 @@ async function handleLine(
   }
   const id = request["id"];
   const method = request["method"];
-  if (!context.authorize(request.token, method)) {
+  if (!context.authorize(request.token, method, request.params)) {
     socket.write(JSON.stringify({ id, error: { message: "Host authorization denied", code: "FORBIDDEN" } }) + "\n");
     return;
   }
@@ -1154,7 +1163,8 @@ async function handleLine(
 const HOST_BUILD = buildInfo();
 
 interface DispatchContext {
-  readonly authorize: (token: unknown, method: string) => boolean;
+  readonly authorize: (token: unknown, method: string, params: unknown) => boolean;
+  readonly parentId: () => string | undefined;
   /** Raw clients currently connected to this host, including probes. */
   readonly clients: () => number;
   /** Clients that completed the explicit attach_session handshake. */
@@ -1200,7 +1210,7 @@ async function dispatch(supervisor: Supervisor, method: string, params: unknown,
     case "spawn_agent": {
       // Ensemble membership is trusted state the ensemble manager sets in-process, never tool input.
       const { ensemble: _ensemble, worktree_snapshot: _snapshot, ...spawn } = input;
-      return supervisor.spawnAgent({ ...spawn, ...(codexThread === undefined ? {} : { codexThread }) } as unknown as SpawnAgentInput);
+      return supervisor.spawnAgent({ ...spawn, parentId: context.parentId(), ...(codexThread === undefined ? {} : { codexThread }) } as unknown as SpawnAgentInput);
     }
     case "start_ensemble":
       return requireEnsembles(context).start(input, codexThread);

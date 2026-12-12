@@ -1243,3 +1243,46 @@ test("socket rejects unknown credentials and separates observer, delegate and ap
     }
   } finally { await server.close(); }
 });
+
+test("shared host binds nesting and descendant limits to the authenticated parent", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "host-lineage-"));
+  const adapter = new FakeAdapter("codex");
+  const supervisor = new Supervisor({ registry: registry(), adapters: new AdapterRegistry([adapter]), cwd });
+  const { socketPath } = hostPaths(cwd);
+  const server = await serveHost({ socketPath, supervisor });
+  const clients: HostClient[] = [];
+  const connect = async (index: number) => {
+    const token = adapter.spawnRequests[index]!.env.SUBAGENT_MCP_CHILD_TOKEN!;
+    assert.ok(token);
+    const client = await HostClient.connect(socketPath, 1000, "delegate", token);
+    clients.push(client);
+    return client;
+  };
+  try {
+    const request = { agent: "general", prompt: "work", description: "test", run_in_background: true };
+    const root = await supervisor.spawnAgent(request);
+    const parent = await connect(0);
+    await assert.rejects(parent.call("spawn_agent", { ...request, name: root.agent_id }), /already in use/);
+    const child = await parent.call("spawn_agent", request) as { agent_id: string };
+    const nested = await connect(1);
+    const grandchild = await nested.call("spawn_agent", request) as { agent_id: string };
+    assert.deepEqual(adapter.spawnRequests.map(r => r.env.SUBAGENT_MCP_DEPTH), ["1", "2", "3"]);
+    await assert.rejects((await connect(2)).call("spawn_agent", request), /nesting depth/);
+    await assert.rejects(parent.call("get_agent_result", { agent: root.agent_id }), /authorization denied/);
+    await assert.rejects(parent.call("resolve_approval"), /authorization denied/);
+    await parent.call("get_agent_result", { agent: child.agent_id });
+    await supervisor.stopAgent(grandchild.agent_id);
+    await supervisor.stopAgent(child.agent_id);
+    for (let i = 0; i < 10; i++) {
+      const result = await parent.call("spawn_agent", request) as { agent_id: string };
+      await supervisor.stopAgent(result.agent_id);
+    }
+    await assert.rejects(parent.call("spawn_agent", request), /12 descendants/);
+    await supervisor.stopAgent(String(root.agent_id));
+    await assert.rejects(parent.call("spawn_agent", request), /authorization denied/);
+    assert.ok(!JSON.stringify(supervisor.exportSnapshot()).includes(adapter.spawnRequests[0]!.env.SUBAGENT_MCP_CHILD_TOKEN!));
+  } finally {
+    for (const client of clients) client.close();
+    await server.close();
+  }
+});

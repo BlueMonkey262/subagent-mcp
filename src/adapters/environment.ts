@@ -1,3 +1,4 @@
+import { MAX_AGENT_DEPTH } from "../core/limits.js";
 import type { Backend } from "../core/types.js";
 
 const common = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM",
@@ -22,5 +23,11 @@ export function backendEnvironment(backend: Backend, options?: NodeJS.ProcessEnv
     if (key.startsWith("SUBAGENT_MCP_") && key !== "SUBAGENT_MCP_DEPTH" &&
         !(backend === "codex" && key === "SUBAGENT_MCP_PROXY_KEY")) delete env[key];
   }
+  if (agent?.SUBAGENT_MCP_CHILD_TOKEN && agent.SUBAGENT_MCP_PARENT_SOCKET) {
+    env.SUBAGENT_MCP_CHILD_TOKEN = agent.SUBAGENT_MCP_CHILD_TOKEN;
+    env.SUBAGENT_MCP_PARENT_SOCKET = agent.SUBAGENT_MCP_PARENT_SOCKET;
+  }
+  // A shared server cannot bind grandchildren to a single parent.
+  if (backend === "opencode") env.SUBAGENT_MCP_DEPTH = String(MAX_AGENT_DEPTH);
   return env;
 }

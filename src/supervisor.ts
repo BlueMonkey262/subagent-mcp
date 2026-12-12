@@ -7,6 +7,7 @@ import type { PermissionConfig } from './config/schema.js';
 
 interface ExecutionMeta {
   contextHints?: string;
+  ancestors?: string[];
   turn: number;
   codexThread?: string;
   cleaned?: boolean;
@@ -107,7 +108,7 @@ import type { AgentConfigSource } from "./config/registry.js";
 import type { Backend, Usage } from "./core/types.js";
 import { BACKENDS } from "./core/types.js";
 import type { ModelConcurrencyRule, ModelEntry, ResolvedAgentConfig } from "./config/schema.js";
-import { AgentCapacity, childDepthEnv, DEFAULT_SCHEDULED_GRACE_MS } from "./core/limits.js";
+import { AgentCapacity, MAX_AGENT_DEPTH, DEFAULT_SCHEDULED_GRACE_MS } from "./core/limits.js";
 import { classifyProviderError, providerOf, type ProviderErrorClass } from "./core/providers.js";
 import { blockReason, describeBlock, envDisabledBackends, isRestrictive, matchesModelPattern, ModelBlockedError } from "./core/model-policy.js";
 import { ConfigInvalidError, ConfigurationError, SubagentError } from "./core/errors.js";
@@ -133,6 +134,7 @@ const MAX_UNDELIVERED_PINGS = 100;
 export type ToolAgentState = "starting" | "running" | "needs_approval" | "completed" | "interrupted" | "failed";
 
 interface AgentRecord {
+  childToken?: string;
   resuming?: { cancelled: boolean; launching: boolean; done: Promise<void> };
   cleaning?: boolean;
   meta: ExecutionMeta;
@@ -216,6 +218,8 @@ export interface AgentSnapshot {
 }
 
 export interface SpawnAgentInput {
+  /** Set only by the host after authenticating a nested call. */
+  readonly parentId?: string;
   /** Internal origin, set by the MCP proxy from Codex call metadata. */
   readonly codexThread?: string | undefined;
   readonly isolation?: 'none' | 'worktree' | undefined;
@@ -406,6 +410,36 @@ export class Supervisor {
   #taskTimers = new Map<string, NodeJS.Timeout>();
   #taskRuns = new Set<Promise<void>>();
   #stopping = false;
+  #socketPath?: string;
+  readonly #launchTokens = new Set<string>();
+  readonly #pendingChildren = new Map<string, number>();
+
+  setHostSocket(path: string): void { this.#socketPath = path; }
+
+  /** Credentials never enter a snapshot or a tool response. */
+  childAccess(token: string, method: string, params: unknown): boolean {
+    const parent = [...this.#agents.values()].find(record => record.childToken === token);
+    if (method === "hello" || method === "tool_catalog") return !!parent || this.#launchTokens.has(token);
+    if (!parent || parent.state !== "running" || parent.meta.permission) return false;
+    if (method === "spawn_agent") return true;
+    if (!params || typeof params !== "object") return false;
+    const args = params as Record<string, unknown>;
+    const owned = (id: unknown) => typeof id === "string" && this.#agents.get(id)?.meta.ancestors?.at(-1) === parent.id;
+    if (method === "wait_for_agents") return Array.isArray(args.agents) && args.agents.every(owned);
+    return ["get_agent_result", "get_agent_events"].includes(method) && owned(args.agent);
+  }
+
+  parentForToken(token: string): string {
+    const parent = [...this.#agents.values()].find(record => record.childToken === token);
+    if (!parent || parent.state !== "running") throw new SupervisorError("Inactive delegation parent");
+    return parent.id;
+  }
+
+  #childEnv(depth: number, token: string): Record<string, string> {
+    return { SUBAGENT_MCP_DEPTH: String(depth),
+      ...(this.#socketPath ? { SUBAGENT_MCP_CHILD_TOKEN: token, SUBAGENT_MCP_PARENT_SOCKET: this.#socketPath } : {}) };
+  }
+
   #undeliveredPings: Record<string, unknown>[] = [];
   #pingFlush: Promise<void> = Promise.resolve();
   #changes = new Set<() => void>();
@@ -1162,29 +1196,49 @@ export class Supervisor {
     if (input.name !== undefined && this.#nameTaken(input.name, task)) {
       throw new SupervisorError(`Agent name "${input.name}" is already in use by an active or completed agent`, { name: input.name });
     }
+    if (input.parentId && (startAt !== undefined || input.depends_on?.length)) {
+      throw new SupervisorError("Nested delegation requires an immediate task");
+    }
     if (startAt !== undefined || input.depends_on?.length) {
       const { start_at: _startAt, delay_seconds: _delay, ...rest } = input;
       return this.#schedule({ ...rest, notify, ...(startAt === undefined ? {} : { start_at: startAt }) });
     }
     const adapter = this.#requireAdapter(resolved.backend);
+    const parent = input.parentId === undefined ? undefined : this.#agents.get(input.parentId);
+    if (input.parentId !== undefined && parent?.state !== "running") throw new SupervisorError("Inactive delegation parent");
+    const ancestors = parent ? [...(parent.meta.ancestors ?? []), parent.id] : [];
+    const root = ancestors[0];
+    if (root) {
+      const pending = this.#pendingChildren.get(root) ?? 0;
+      const used = [...this.#agents.values()].filter(r => r.meta.ancestors?.[0] === root).length;
+      if (used + pending >= 12) throw new SupervisorError("Delegation tree limit of 12 descendants reached");
+      this.#pendingChildren.set(root, pending + 1);
+    }
     if (input.name !== undefined) this.#reservedNames.add(input.name);
     try {
-      return await this.#launch(input, resolved, adapter, permission, notify, task);
+      return await this.#launch(input, resolved, adapter, permission, notify, ancestors, parent?.cwd ?? this.#cwd, task);
     } finally {
+      if (root) {
+        const left = this.#pendingChildren.get(root)! - 1;
+        if (left) this.#pendingChildren.set(root, left);
+        else this.#pendingChildren.delete(root);
+      }
       if (input.name !== undefined) this.#reservedNames.delete(input.name);
     }
   }
 
   #nameTaken(name: string, owner?: PendingTask): boolean {
-    return this.#names.has(name) || this.#reservedNames.has(name) || [...this.#pending.values()].some(
+    return this.#agents.has(name) || this.#pending.has(name) || this.#names.has(name) || this.#reservedNames.has(name) || [...this.#pending.values()].some(
       task => task !== owner && (task.state === "queued" || task.state === "starting") && task.input.name === name);
   }
 
   async #launch(input: SpawnAgentInput, resolved: ReturnType<AgentConfigSource["resolveAgent"]>,
-    adapter: BackendAdapter, permission: PermissionConfig, notify: NotifyMode, task?: PendingTask): Promise<Readonly<Record<string, unknown>>> {
-    const childEnv = childDepthEnv(process.env);
+    adapter: BackendAdapter, permission: PermissionConfig, notify: NotifyMode, ancestors: string[], cwd: string, task?: PendingTask): Promise<Readonly<Record<string, unknown>>> {
+    const depth = ancestors.length + 1;
+    if (depth > MAX_AGENT_DEPTH) throw new SupervisorError(`Cannot spawn below nesting depth ${MAX_AGENT_DEPTH}`);
+    const childToken = randomUUID();
     const timeoutSeconds = input.timeout ?? resolved.timeout ?? null;
-    const release = await this.#acquireCapacity(resolved.backend, resolved.model);
+    const release = await this.#acquireCapacity(resolved.backend, resolved.model, ancestors.length > 0);
     if (task?.state === 'interrupted') { release(); return { status: 'interrupted' }; }
     // Shutdown may have begun while this spawn waited for a slot. Do not launch after the
     // host's adapters have closed; leave a queued task for the replacement host.
@@ -1203,7 +1257,7 @@ export class Supervisor {
     let agentDefinition: AgentDefinitionMetadata | undefined;
     try {
       if (input.isolation === 'worktree') {
-        worktree = await createWorktree(this.#cwd, input.worktree_snapshot?.base);
+        worktree = await createWorktree(cwd, input.worktree_snapshot?.base);
         if (input.worktree_snapshot) {
           await applySnapshot(worktree, input.worktree_snapshot);
           if (input.worktree_snapshot.dirty && input.worktree_snapshot.commit !== worktree.base_commit) {
@@ -1215,11 +1269,13 @@ export class Supervisor {
       // Config can hot-reload while worktree setup commands run.
       this.#assertConfigValid();
       this.#assertModelAllowed(resolved.backend, resolved.model);
-      agentDefinition = await this.#captureAgentDefinition(resolved, worktree?.path ?? this.#cwd);
+      agentDefinition = await this.#captureAgentDefinition(resolved, worktree?.path ?? cwd);
       // The last point at which no child exists: config resolution, worktree setup and agent
       // definition capture are all async, so shutdown may have started meanwhile.
       if (this.#stopping) throw new HostShutdownError();
-      const hints = contextTools(worktree?.path ?? this.#cwd, resolved.env.PATH);
+      const hints = contextTools(worktree?.path ?? cwd, resolved.env.PATH);
+      if (input.parentId && this.#agents.get(input.parentId)?.state !== "running") throw new SupervisorError("Inactive delegation parent");
+      this.#launchTokens.add(childToken);
       const turn = await adapter.spawn({
         prompt: input.prompt + (input.result_schema ? '\nReturn only JSON matching this schema: ' + JSON.stringify(input.result_schema) : ''),
         description: input.description,
@@ -1227,9 +1283,9 @@ export class Supervisor {
         ...(resolved.modelProvider === undefined ? {} : { modelProvider: resolved.modelProvider }),
         ...(resolved.antigravityAgent === undefined ? {} : { antigravityAgent: resolved.antigravityAgent }),
         ...(resolved.antigravityAgentFile === undefined ? {} : { antigravityAgentFile: resolved.antigravityAgentFile }),
-        cwd: worktree?.path ?? this.#cwd,
+        cwd: worktree?.path ?? cwd,
         systemPrompt: withContextTools(resolved.systemPrompt, hints),
-        env: { ...resolved.env, SUBAGENT_MCP_DEPTH: childEnv.SUBAGENT_MCP_DEPTH ?? "1" },
+        env: { ...resolved.env, ...this.#childEnv(depth, childToken) },
         permission,
         ...(input.max_turns !== undefined ? { maxTurns: input.max_turns } : resolved.maxTurns !== undefined ? { maxTurns: resolved.maxTurns } : {}),
         ...(timeoutSeconds === null ? {} : { timeoutMs: timeoutSeconds * 1000 }),
@@ -1238,12 +1294,14 @@ export class Supervisor {
         ...(resolved.vibeTransport === undefined ? {} : { vibeTransport: resolved.vibeTransport }),
         ...(resolved.reasoningEffort === undefined ? {} : { reasoningEffort: resolved.reasoningEffort }),
       });
+      this.#launchTokens.delete(childToken);
       launched = true;
       const now = new Date().toISOString();
       const picked = input.name !== undefined ? { name: input.name } : this.#nextAgentName();
       const name = picked.name;
       const record: AgentRecord = {
-        meta: { turn: 1, history: [], contextHints: hints, notify, ...(input.codexThread ? { codexThread: input.codexThread } : {}), ...(input.permission ? { permission } : {}), ...(worktree ? { worktree } : {}),
+        childToken,
+        meta: { ancestors, turn: 1, history: [], contextHints: hints, notify, ...(input.codexThread ? { codexThread: input.codexThread } : {}), ...(input.permission ? { permission } : {}), ...(worktree ? { worktree } : {}),
           ...(input.group_id ? { group_id: input.group_id } : {}),
           ...(input.ensemble ? { ensemble: { id: input.ensemble.id, role: input.ensemble.role } } : {}),
           ...(input.result_schema ? { schema: input.result_schema } : {}),
@@ -1257,7 +1315,7 @@ export class Supervisor {
         model: resolved.model,
         ...(resolved.reasoningEffort === undefined ? {} : { effort: resolved.reasoningEffort }),
         agentConfig: resolved.name,
-        cwd: worktree?.path ?? this.#cwd,
+        cwd: worktree?.path ?? cwd,
         state: "starting",
         background: input.run_in_background === true,
         detached: input.run_in_background === true,
@@ -1283,6 +1341,7 @@ export class Supervisor {
       if (!record.background) await this.#waitForNotableState(record);
       return this.#cappedResult(record, input.max_result_chars);
     } catch (error) {
+      this.#launchTokens.delete(childToken);
       release();
       if (worktree && !launched) {
         try { await discardWorktree(worktree); }
@@ -1417,7 +1476,7 @@ export class Supervisor {
       ...(effort === undefined ? {} : { reasoningEffort: effort }),
     });
     const definition = await this.#captureAgentDefinition(resolved, record.cwd, record.meta.agentDefinition, allowDefinitionChange);
-    const childEnv = childDepthEnv(process.env);
+    record.childToken ??= randomUUID();
     const timeoutSeconds = timeout ?? resolved.timeout ?? record.timeoutSeconds;
     const resumed = await adapter.resume({
       agentId: record.id,
@@ -1428,7 +1487,7 @@ export class Supervisor {
       ...(resolved.antigravityAgent === undefined ? {} : { antigravityAgent: resolved.antigravityAgent }),
       ...(resolved.antigravityAgentFile === undefined ? {} : { antigravityAgentFile: resolved.antigravityAgentFile }),
       systemPrompt: withContextTools(resolved.systemPrompt, record.meta.contextHints ?? ""),
-      env: { ...resolved.env, SUBAGENT_MCP_DEPTH: childEnv.SUBAGENT_MCP_DEPTH ?? "1" },
+      env: { ...resolved.env, ...this.#childEnv((record.meta.ancestors?.length ?? 0) + 1, record.childToken) },
       permission: intersectPermission(resolved.permission, record.meta.permission),
       ...(resolved.maxTurns === undefined ? {} : { maxTurns: resolved.maxTurns }),
       ...(resolved.vibeMaxTokens === undefined ? {} : { vibeMaxTokens: resolved.vibeMaxTokens }),
@@ -2525,7 +2584,7 @@ export class Supervisor {
   #requireRecord(agentOrName: string): AgentRecord {
     const task = this.#pending.get(agentOrName);
     if (task?.result?.agent_id) return this.#requireRecord(String(task.result.agent_id));
-    const id = this.#names.get(agentOrName) ?? agentOrName;
+    const id = this.#agents.has(agentOrName) ? agentOrName : this.#names.get(agentOrName) ?? agentOrName;
     const record = this.#agents.get(id);
     if (!record) throw new SupervisorError(`Unknown agent "${agentOrName}"`, { agent: agentOrName });
     return record;
@@ -2596,9 +2655,14 @@ export class Supervisor {
     return keys;
   }
 
-  async #acquireCapacity(backend: Backend, model: string): Promise<() => void> {
+  async #acquireCapacity(backend: Backend, model: string, nested = false): Promise<() => void> {
     const keys = this.#capacityKeys(backend, model);
     const provider = providerOf(backend, model);
+    // Never queue behind a parent that may itself be waiting for this call.
+    if (nested) {
+      if (provider && this.#gate(provider).cooldownUntil > Date.now()) throw new SupervisorError("Provider is cooling down");
+      return this.#capacity.acquire(`nested-${randomUUID()}`, keys);
+    }
     if (provider === undefined) return this.#capacity.acquireWhenFree(`pending-${randomUUID()}`, keys);
     const gate = this.#gate(provider);
     for (;;) {
