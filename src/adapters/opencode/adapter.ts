@@ -1,3 +1,4 @@
+import { backendEnvironment } from "../environment.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { execFile, spawn as nodeSpawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { promisify } from "node:util";
@@ -364,7 +365,7 @@ export class OpenCodeAdapter implements BackendAdapter {
     try {
       const { stdout } = await execFileAsync(this.#options.executable, ["--version"], {
         timeout: 10_000,
-        env: { ...process.env, ...this.#options.env },
+        env: { ...backendEnvironment("opencode", this.#options.env) },
       });
       const major = Number.parseInt(/(\d+)\.\d+\.\d+/.exec(stdout)?.[1] ?? "", 10);
       return Number.isFinite(major) && major >= 2 ? "v2" : "v1";
@@ -391,7 +392,7 @@ export class OpenCodeAdapter implements BackendAdapter {
     // `--pure` exists only on v1's `serve`; v2 rejects it ("Unknown flag") and exits before listening.
     const serveArgs = ["serve", "--hostname", this.#options.hostname, "--port", "0", ...(protocol === "v1" ? ["--pure"] : [])];
     const child = nodeSpawn(this.#options.executable, serveArgs, {
-      env: { ...process.env, ...this.#options.env, ...(password === undefined ? {} : { OPENCODE_SERVER_PASSWORD: password }) },
+      env: { ...backendEnvironment("opencode", this.#options.env), ...(password === undefined ? {} : { OPENCODE_SERVER_PASSWORD: password }) },
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       // Own process group so shutting the server down also reaps commands it spawned.

@@ -1,3 +1,4 @@
+import { backendEnvironment } from "../environment.js";
 import { spawn as nodeSpawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -363,7 +364,7 @@ export class CodexAdapter implements BackendAdapter {
   #launch(request: Pick<SpawnRequest, "cwd" | "model"> & { readonly env?: SpawnRequest["env"] }, expectedThreadId?: string): CodexSession {
     const child = this.#spawnProcess(this.#options.executable, [...this.#options.executableArgs], {
       cwd: request.cwd,
-      env: { ...process.env, ...this.#options.env, ...request.env },
+      env: backendEnvironment("codex", this.#options.env, request.env),
       shell: false,
       windowsHide: true,
       // Own process group so stop and timeout can reap shells Codex spawned.

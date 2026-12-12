@@ -12,3 +12,14 @@ test("runtime state is outside the checkout and malformed queues fail closed", a
   await writeFile(file, JSON.stringify({ version: 1, agents: [], pending: [{ state: "queued" }] }));
   await assert.rejects(readSnapshot(file));
 });
+
+import { backendEnvironment } from "../src/adapters/environment.js";
+test("backend environments filter credentials and host flags even with overrides", () => {
+  const old = process.env;
+  try {
+    process.env = { PATH: "/bin", ANTHROPIC_API_KEY: "a", OPENAI_API_KEY: "b", EXTRA: "c",
+      SUBAGENT_MCP_HOST: "1", SUBAGENT_MCP_PASS_CODEX: "EXTRA,SUBAGENT_MCP_HOST" };
+    assert.deepEqual(backendEnvironment("codex", {}, { SUBAGENT_MCP_HOST: "1", SUBAGENT_MCP_DEPTH: "2" }),
+      { PATH: "/bin", OPENAI_API_KEY: "b", EXTRA: "c", SUBAGENT_MCP_DEPTH: "2" });
+  } finally { process.env = old; }
+});

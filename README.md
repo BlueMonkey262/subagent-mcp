@@ -800,3 +800,12 @@ Vibe uses model aliases whose own config sets thinking. Unsupported
 values remain errors. Usage and monetary cost are reported only when supplied by
 the backend; the bridge does not invent price estimates (Vibe's own estimate is
 labelled `costBasis: estimated`).
+
+### Child environments
+
+Backends inherit common system variables and backend-specific login settings.
+For additional variables set a comma-separated list in the host environment, for example
+`SUBAGENT_MCP_PASS_OPENCODE=MISTRAL_API_KEY,MY_ENDPOINT_KEY` for OpenCode providers
+and endpoint references. Restart after changes. The shared OpenCode server uses host settings.
+Treat explicit agent environment overrides as trusted configuration. Environment filtering
+does not restrict access to files under HOME.

@@ -1,3 +1,4 @@
+import { backendEnvironment } from "../environment.js";
 import { randomUUID } from "node:crypto";
 import { spawn as nodeSpawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
 
@@ -262,7 +263,7 @@ export class AntigravityAdapter implements BackendAdapter {
       ...buildAntigravityArguments(request, expectedAgentId),
     ], {
       cwd: request.cwd,
-      env: { ...process.env, ...this.#options.env, ...request.env },
+      env: backendEnvironment("antigravity", this.#options.env, request.env),
       shell: false,
       windowsHide: true,
       // Own process group so stop and timeout can reap shells the CLI spawned.

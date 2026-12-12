@@ -1,3 +1,4 @@
+import { backendEnvironment } from "../environment.js";
 import { randomUUID } from "node:crypto";
 import { spawn as nodeSpawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
 
@@ -223,7 +224,7 @@ export class CopilotAdapter implements BackendAdapter {
       ...buildCopilotArguments(request, expectedAgentId),
     ], {
       cwd: request.cwd,
-      env: { ...process.env, ...this.#options.env, ...request.env },
+      env: backendEnvironment("copilot", this.#options.env, request.env),
       shell: false,
       windowsHide: true,
       // Own process group so stop_agent/timeout can reap the whole tree (`copilot` spawns shells).
