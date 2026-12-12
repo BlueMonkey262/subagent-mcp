@@ -255,6 +255,25 @@ test("v2: a failed idle with no error still emits OPENCODE_TURN_FAILED before tu
   }
 });
 
+test("v2: incompatible provider history names the model and preserves the rejected field", async () => {
+  const fake = new FakeV2();
+  const baseUrl = await fake.listen();
+  const adapter = new OpenCodeAdapter({ baseUrl, protocol: "v2", password: PASSWORD, ...fast });
+  try {
+    const turn = await adapter.spawn({ ...request(), model: "opencode-go/iceman-contributor-free" });
+    const events = adapter.events(turn.agentId)[Symbol.asyncIterator]();
+    fake.push({ id: "err", type: "error", time: { created: Date.now() }, error: {
+      type: "provider.api", message: "messages[2].reasoning_details: cannot preserve this message field across protocols",
+    } });
+    const error = (await nextEvent(events, "error")).data as { code: string; message: string };
+    assert.equal(error.code, "OPENCODE_PROTOCOL_INCOMPATIBLE");
+    assert.match(error.message, /iceman-contributor-free.*another model.*reasoning_details/);
+  } finally {
+    await adapter.closeAll();
+    fake.close();
+  }
+});
+
 test("v2: a provider error in the turn log is reported once, classified, ahead of the failed turn", async () => {
   const fake = new FakeV2();
   const baseUrl = await fake.listen();

@@ -33,6 +33,9 @@ async function main() {
       if (!hello.router) throw new Error("Start the rolling router after the legacy host has drained. See UPDATING.md.");
       const argument = command === "rollback" ? { rollback: true } : { build: value };
       console.log(JSON.stringify(await client.call("upgrade_host", argument), null, 2));
+      if (process.stderr.isTTY) {
+        console.error("Follow results across workers with subagent-mcp events --follow. Locate project logs with subagent-mcp state-path.");
+      }
     }
   } finally {
     client.close();

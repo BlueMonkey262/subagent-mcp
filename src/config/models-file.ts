@@ -19,6 +19,15 @@ export interface ModelsFileResolution {
   readonly checked: readonly string[];
 }
 
+/** Use the same definition search path regardless of which launcher starts the host first. */
+export function resolveAgentDirectories(options: ResolveModelsFileOptions = {}) {
+  const configured = (options.env ?? process.env).SUBAGENT_MCP_AGENTS_DIR;
+  if (configured) return { agentsDirectory: configured };
+  const agentsDirectory = join(options.cwd ?? process.cwd(), ".subagents");
+  const fallback = join(options.installDirectory ?? installRoot(), ".subagents");
+  return { agentsDirectory, ...(agentsDirectory === fallback ? {} : { fallbackAgentsDirectory: fallback }) };
+}
+
 export interface ResolveModelsFileOptions {
   /** Project directory the server was started in. Defaults to `process.cwd()`. */
   readonly cwd?: string;

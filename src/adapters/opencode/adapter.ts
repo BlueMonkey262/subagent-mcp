@@ -718,9 +718,15 @@ export class OpenCodeAdapter implements BackendAdapter {
     if (error === undefined) return false;
     session.providerErrorTurn = session.turnId;
     const kind = classifyProviderError(error.message, error.statusCode);
+    const incompatible = /cannot preserve this message field across protocols/i.test(error.message);
     this.#emit(sessionId, "error", {
-      code: kind === "rate_limit" ? "OPENCODE_RATE_LIMITED" : kind === "auth" ? "OPENCODE_AUTH_FAILED" : kind === "quota" ? "OPENCODE_QUOTA_EXCEEDED" : "OPENCODE_PROVIDER_ERROR",
-      message: scanChildOutput(error.message),
+      code: incompatible ? "OPENCODE_PROTOCOL_INCOMPATIBLE"
+        : kind === "rate_limit" ? "OPENCODE_RATE_LIMITED"
+        : kind === "auth" ? "OPENCODE_AUTH_FAILED"
+        : kind === "quota" ? "OPENCODE_QUOTA_EXCEEDED" : "OPENCODE_PROVIDER_ERROR",
+      message: scanChildOutput(incompatible
+        ? `OpenCode and the provider for ${session.model ?? "this model"} cannot exchange tool history. Try another model or provider. ${error.message}`
+        : error.message),
       fatal: false,
       details: {
         ...(session.model === undefined ? {} : { model: session.model }),

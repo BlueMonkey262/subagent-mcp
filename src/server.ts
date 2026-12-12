@@ -12,7 +12,7 @@ import {
   createChannelNotifier,
   createEnsembleChannelNotifier,
 } from "./channel.js";
-import { resolveModelsFile } from "./config/models-file.js";
+import { resolveAgentDirectories, resolveModelsFile } from "./config/models-file.js";
 import { HostSession, runHost } from "./host.js";
 import { installRoot } from "./install-paths.js";
 import { attachSessionAfterInitialize } from "./session.js";
@@ -31,7 +31,6 @@ async function main(): Promise<void> {
   const nested = !!process.env.SUBAGENT_MCP_DEPTH;
   const authenticatedChild = !!process.env.SUBAGENT_MCP_CHILD_TOKEN && !!process.env.SUBAGENT_MCP_PARENT_SOCKET;
   const cwd = process.cwd();
-  const agentsDirectory = process.env.SUBAGENT_MCP_AGENTS_DIR ?? `${cwd}/.subagents`;
   const models = resolveModelsFile({ cwd });
 
   const server = new McpServer(
@@ -40,8 +39,7 @@ async function main(): Promise<void> {
   );
   const host = new HostSession({
     cwd,
-    agentsDirectory,
-    ...(process.env.SUBAGENT_MCP_AGENTS_DIR ? {} : { fallbackAgentsDirectory: `${installRoot()}/.subagents` }),
+    ...resolveAgentDirectories({ cwd }),
     modelsFile: models.path,
     modelsFileChecked: models.checked,
     scriptPath: fileURLToPath(import.meta.url),

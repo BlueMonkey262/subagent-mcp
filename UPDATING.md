@@ -33,6 +33,12 @@ person's own files only with their yes, show diffs, and keep their comments and 
 
 Releases that change `models.yaml` or agent-config semantics must add a dated note here:
 
+- *2026-12-12, follow-ups and results.* Busy agents combine multiple `send_message` prompts
+  into one follow-up. Use `replace_queued: true` to replace the pending batch.
+  Result logs now live under `~/.local/state/subagent-mcp/projects/<key>/` by default.
+  Run `subagent-mcp state-path` from the project for the exact directory. Recover missed
+  turns with `subagent-mcp events --since <ISO-TIME> --full` and add `--follow` to keep watching.
+
 - *2026-12-12, shared agent definitions and Claude notifications.* A project containing
   only a roster or a legacy memory directory uses the install's agent definitions. A local
   definition set or an explicit `SUBAGENT_MCP_AGENTS_DIR` remains authoritative. Back up

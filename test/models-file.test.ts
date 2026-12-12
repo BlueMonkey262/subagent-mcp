@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
-import { missingModelsFileMessage, resolveModelsFile } from "../src/config/models-file.js";
+import { resolveAgentDirectories, missingModelsFileMessage, resolveModelsFile } from "../src/config/models-file.js";
 import { loadModelsFile } from "../src/config/registry.js";
 import { BACKENDS } from "../src/core/types.js";
 
@@ -19,6 +19,15 @@ async function fixture(): Promise<{ cwd: string; install: string }> {
   ]);
   return { cwd, install };
 }
+
+test("launchers keep the install fallback unless an explicit agent directory is set", () => {
+  const paths = { cwd: "/project", installDirectory: "/install" };
+  assert.deepEqual(resolveAgentDirectories({ ...paths, env: {} }), {
+    agentsDirectory: "/project/.subagents", fallbackAgentsDirectory: "/install/.subagents",
+  });
+  assert.deepEqual(resolveAgentDirectories({ ...paths, env: { SUBAGENT_MCP_AGENTS_DIR: "/chosen" } }),
+    { agentsDirectory: "/chosen" });
+});
 
 test("models.yaml resolution prefers the environment, then the project, then the install", async () => {
   const { cwd, install } = await fixture();

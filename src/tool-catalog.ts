@@ -98,7 +98,7 @@ export const TOOL_CATALOG: readonly ToolDefinition[] = [
       "`wait_expired: true` and leaves the turn running. Codex resumes replay the whole thread with no prompt cache: " +
       "the result includes a warning, and a resume after a long idle (default 30 minutes, codexResumeIdleSeconds in " +
       "models.yaml) is refused unless allow_expensive_resume is true. `timeout` is the turn cap in seconds and is " +
-      "echoed as timeout_seconds. If the agent is still mid-turn, this queues the message (one slot) for delivery " +
+      "echoed as timeout_seconds. If the agent is still mid-turn, messages append to one follow-up prompt for delivery " +
       "the moment the current turn ends — call list_agents/get_agent_events if you need to know when it lands. " +
       "`notify` changes the completion ping policy for this and later turns (`always`, `on_failure`, `never`); " +
       "needs_approval always pings. Results are capped at 4000 characters by default; set `max_result_chars` to " +
@@ -106,6 +106,9 @@ export const TOOL_CATALOG: readonly ToolDefinition[] = [
     inputSchema: {
       agent: z.string().describe("Agent ID or name"),
       prompt: z.string(),
+      replace_queued: z.boolean().optional().describe(
+        "Replace the entire pending prompt and its turn options. Fails if delivery already started or nothing is queued.",
+      ),
       notify: z.enum(['always', 'on_failure', 'never']).optional().describe(
         "Completion ping policy for this and later turns: always (default), on_failure, or never. " +
         "needs_approval always pings.",

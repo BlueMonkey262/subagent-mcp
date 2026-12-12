@@ -5,11 +5,10 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 
 import { FileAntigravityAgentResolver } from "../dist/src/adapters/antigravity/agent-definition.js";
-import { resolveModelsFile } from "../dist/src/config/models-file.js";
+import { resolveAgentDirectories, resolveModelsFile } from "../dist/src/config/models-file.js";
 import { loadConfigRegistry } from "../dist/src/config/registry.js";
 
 const cwd = process.cwd();
-const agentsDirectory = process.env.SUBAGENT_MCP_AGENTS_DIR ?? join(cwd, ".subagents");
 const modelsFile = resolveModelsFile({ cwd }).path;
 const resolver = new FileAntigravityAgentResolver();
 
@@ -28,7 +27,7 @@ if (command === undefined || command === "-h" || command === "--help") {
 
 let registry;
 try {
-  registry = await loadConfigRegistry({ agentsDirectory, modelsFile });
+  registry = await loadConfigRegistry({ ...resolveAgentDirectories({ cwd }), modelsFile });
 } catch (error) {
   console.error(`subagent-mcp: ${error instanceof Error ? error.message : String(error)}`);
   process.exit(1);

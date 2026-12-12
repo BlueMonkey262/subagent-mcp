@@ -394,13 +394,24 @@ test("a failed Claude channel send survives disconnection and a successful retry
       agent: "general", prompt: "test", description: "delivery", run_in_background: true,
     }) as AgentResult;
     await eventually(async () => failed ? true : undefined);
-    first.close();
     const pending = async () => JSON.parse(await readFile(hostPaths(project.cwd).snapshotPath, "utf8")).undeliveredPings ?? [];
     assert.equal((await pending())[0]?.agent_id, receipt.agent_id);
+    // Retire the old worker with an offline completion. The replacement must still
+    // retry a transient channel failure without needing another reconnect.
+    const { next } = await preparedBuilds(project.cwd, join(root, "candidate-install"));
     const delivered: unknown[] = [];
-    second.onDetached(event => delivered.push(event.agent_id));
+    let retry = false;
+    second.onDetached(event => {
+      if (!retry) { retry = true; throw new Error("temporary transport failure"); }
+      delivered.push(event.agent_id);
+    });
     second.onEnsemble(() => {});
     await second.connect();
+    first.close();
+    const old = (await second.call("host_status") as Status).active_generation;
+    await second.call("upgrade_host", { build: next });
+    await eventually(async () => (await second.call("host_status") as Status).generations.find(
+      generation => generation.id === old && generation.state === "archived"), 15_000);
     await second.attachSession();
     await eventually(async () => (await pending()).length === 0 ? true : undefined);
     assert.deepEqual(delivered, [receipt.agent_id]);

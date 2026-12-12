@@ -38,8 +38,9 @@ export const CHANNEL_INSTRUCTIONS =
   'Schedule work for later (for example overnight) with spawn_agent\'s start_at or delay_seconds; it returns a ' +
   'queued task receipt immediately. Choose notify per job: "always" (default), "on_failure", or "never"; ' +
   "needs_approval always pings. If no Claude Code session is attached when a background agent settles, the ping " +
-  "is queued and delivered when a session next attaches (at most once). A scheduled task whose start was missed " +
+  "is queued for retry when a session next attaches. A scheduled task whose start was missed " +
   "past the grace window is blocked with MISSED_START. " +
+  "Use `subagent-mcp events --follow` to watch results across upgrades and add `--since ISO-TIME` to recover missed turns. " +
   "Channel events reach only terminal sessions started with channels enabled. Elsewhere, such as the Claude " +
   `desktop app, wake on completion by running \`${CLI} wait <agent...>\` as a background shell command after a ` +
   "background spawn: it exits when the agents settle (exit 0 completed, 2 failed or interrupted) or one needs " +
@@ -103,12 +104,28 @@ export function formatEnsembleEvent(event: Readonly<Record<string, unknown>>): C
 
 /** Resolve after the MCP transport accepts the event. The proxy acknowledges it to the router. */
 export function createChannelNotifier(server: Server): (result: Readonly<Record<string, unknown>>) => Promise<void> {
+  // A peer can miss an acknowledgment and cause a broadcast retry, even while our own
+  // transport write is pending. Keep successful turn receipts across host reconnects.
+  const receipts = new Map<string, Promise<void>>();
   return async (result) => {
     if (!isClaudeCodeClient(server.getClientVersion()?.name)) return;
+    const key = typeof result.agent_id === "string" && typeof result.turn === "number" &&
+      result.status !== "needs_approval"
+      ? JSON.stringify([result.agent_id, result.turn]) : undefined;
+    const receipt = key && receipts.get(key);
+    if (receipt) return receipt;
     const { content, meta } = formatChannelEvent(result);
     // The SDK's notification type is closed over standard MCP methods; a channel event is a Claude Code extension.
     const notify = server.notification.bind(server) as (n: { method: string; params: unknown }) => Promise<void>;
-    await notify({ method: CHANNEL_METHOD, params: { content, meta } });
+    const write = notify({ method: CHANNEL_METHOD, params: { content, meta } });
+    if (!key) return write;
+    receipts.set(key, write);
+    if (receipts.size > 512) receipts.delete(receipts.keys().next().value!);
+    try { await write; }
+    catch (error) {
+      if (receipts.get(key) === write) receipts.delete(key);
+      throw error;
+    }
   };
 }
 

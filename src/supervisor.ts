@@ -197,7 +197,7 @@ interface AgentRecord {
   /** Adapter turn id for the turn in progress, when known. */
   currentTurnId?: string;
   pendingApprovalId?: string;
-  /** One queued send_message, delivered once the current turn reaches turn.completed. */
+  /** Combined follow-up prompt delivered once the current turn reaches turn.completed. */
   pendingMessage?: {
     readonly prompt: string;
     readonly codexThread?: string;
@@ -309,6 +309,7 @@ export interface AgentOutcome {
 }
 
 export interface SendMessageInput {
+  readonly replace_queued?: boolean | undefined;
   readonly codexThread?: string | undefined;
   readonly agent: string;
   readonly prompt: string;
@@ -1548,6 +1549,14 @@ export class Supervisor {
     this.checkLiveness();
     const record = this.#requireRecord(input.agent);
     if (record.resuming || record.cleaning) throw new SupervisorError(`Agent ${record.id} is already resuming or being cleaned up`);
+    const pending = record.pendingMessage;
+    const busy = record.state === "starting" || record.state === "running";
+    if (input.replace_queued && (!busy || !pending)) {
+      throw new SupervisorError("No queued message to replace. The follow-up may already have started.");
+    }
+    if (busy && pending && pending.codexThread !== input.codexThread) {
+      throw new SupervisorError("The pending follow-up belongs to another notification thread.");
+    }
     if (input.notify !== undefined) {
       record.meta.notify = resolveNotify(input.notify);
       record.updatedAt = new Date().toISOString();
@@ -1560,23 +1569,17 @@ export class Supervisor {
     if (record.meta.cleaned) throw new SupervisorError("Worktree was removed; spawn a new agent");
     this.#assertModelAllowed(record.backend, record.model);
     if (record.state === "starting" || record.state === "running") {
-      // No queue used to mean "already has an active turn" was a hard error, forcing the caller
-      // to notice and manually resend once the child finished — finding #5 in
-      // docs/reviews/usage-review-2026-09-05.md. One slot is enough: queueing a second message
-      // while one is already waiting would silently drop whichever loses, so that's rejected too.
-      if (record.pendingMessage !== undefined) {
-        throw new SupervisorError(`Agent ${record.id} already has a message queued for delivery after its current turn`, {
-          agentId: record.id,
-        });
-      }
+      // Combine additions into one follow-up turn. A replacement starts with fresh options.
+      const previous = input.replace_queued ? undefined : pending;
+      if (record.backend === "codex") delete record.warning;
       record.pendingMessage = {
-        prompt: input.prompt,
+        ...previous,
+        prompt: previous ? previous.prompt + "\n\n" + input.prompt : input.prompt,
         ...(input.codexThread === undefined ? {} : { codexThread: input.codexThread }),
         ...(input.effort === undefined ? {} : { effort: input.effort }),
         ...(input.timeout === undefined ? {} : { timeout: input.timeout }),
-        ...(input.allow_agent_definition_change === true ? { allowDefinitionChange: true } : {}),
+        ...(input.allow_agent_definition_change === undefined ? {} : { allowDefinitionChange: input.allow_agent_definition_change }),
       };
-      if (input.timeout !== undefined) record.timeoutSeconds = input.timeout;
       record.updatedAt = new Date().toISOString();
       void this.#writeSnapshot().catch(error => { this.#storageError = String(error); });
       if (input.run_in_background === true) record.detached = true;
@@ -2389,7 +2392,9 @@ export class Supervisor {
       return { ...base, status: "needs_approval", ...this.#approvalDetails(record) };
     }
     if (record.state === "running" || record.state === "starting") {
-      return { ...base, status: "running", ...(record.pendingMessage === undefined ? {} : { queued: true }) };
+      return { ...base, status: "running", ...(record.pendingMessage === undefined ? {} : {
+        queued: true, timeout_seconds: record.pendingMessage.timeout ?? record.timeoutSeconds,
+      }) };
     }
     return {
       ...base,

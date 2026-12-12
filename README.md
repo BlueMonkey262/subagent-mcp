@@ -10,6 +10,10 @@ against their installed CLIs (Vibe's contract: [`docs/protocol/vibe.md`](docs/pr
 `<state>` means `$XDG_STATE_HOME/subagent-mcp/projects/<key>` (default state home `~/.local/state`).
 The key is the first 32 hex digits of SHA-256 of the canonical project path.
 Run `subagent-mcp state-path` from the project to locate it. For rolling upgrades, see [Updating subagent-mcp](UPDATING.md).
+Turn logs moved out of the checkout. Run `subagent-mcp events --follow` to watch all workers.
+To recover missed completions, run `subagent-mcp events --since 2026-12-12T12:00:00Z --full`
+with the time your connection dropped. Use `--all` if the start time is unknown.
+
 Old checkout-local sessions and schedules are intentionally left untouched and never imported.
 Review and reschedule any outstanding jobs. Invalid private snapshots stop startup for inspection.
 
@@ -615,6 +619,14 @@ message is queued but immediate wake-up is not guaranteed. Queued notifications 
 messages and can start a new model turn and consume plan usage. After upgrading, an older shared
 host must be restarted once its active work and other sessions permit it.
 
+### Sending follow-ups while an agent works
+
+Each `send_message` during a running turn appends its prompt to one follow-up turn in arrival
+order. Later explicit turn options override earlier ones. Use `replace_queued: true` with the
+complete revised prompt and desired turn options to replace the pending batch. If the batch
+has already started, replacement fails without launching another turn. Use
+`run_in_background: true` for an immediate receipt. A pending batch shows `queued: true`.
+
 ## Claude Code channel (background completion alerts)
 
 When a `run_in_background` agent (or `send_message` with `run_in_background`) settles, the
@@ -634,8 +646,10 @@ the outcome. See `src/channel.ts`.
 - **Offline queue.** If no attached Claude Code session is available when a background agent
   settles, the ping is persisted (up to 100, oldest dropped) and delivered after the next session
   completes the MCP initialize handshake and explicitly attaches. Probes and other MCP clients do
-  not drain it. A ping is removed from the queue only after its socket write succeeds; a crash
-  between the write and the removal can redeliver it.
+  not drain it. Updated proxies acknowledge delivery after the MCP transport accepts the event.
+  Each proxy remembers the last 512 terminal turns across host reconnects to suppress repeat
+  broadcasts. Restarting the proxy clears that memory. A crash before acknowledgment can still
+  cause redelivery. Claude Code can also suppress events after transport acceptance.
 - **Opt-in per session.** Channels are a research preview; a custom server is not on the
   allowlist, so start Claude Code with
   `claude --dangerously-load-development-channels server:subagent-mcp`. Without it Claude Code
@@ -759,8 +773,8 @@ overrides); `result_truncated` is set and `get_agent_result` returns the full te
 and cumulative usage. Use `turn` to select a turn, or `offset` and `limit` to page
 history. Unknown usage totals remain null. Results survive client disconnection
 and host restart; live turns interrupted by a host restart still require explicit
-resume. Turn results are also appended to `sessions.json.results.jsonl` beside
-the host snapshot, before completion notifications. `storage_error` reports
+resume. Each worker appends turn results to `sessions.json.results.jsonl` beside
+its own snapshot, before completion notifications. `storage_error` reports
 persistence failures. Notifications are convenience signals, not durable delivery.
 
 Spawn options:

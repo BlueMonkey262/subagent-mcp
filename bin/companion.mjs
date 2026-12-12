@@ -2,18 +2,16 @@
 import { createInterface } from 'node:readline/promises';
 import { stdin, stdout } from 'node:process';
 import { resolve, dirname } from 'node:path';
-import { existsSync } from 'node:fs';
 import { readFile, writeFile, copyFile } from 'node:fs/promises';
 import { parseDocument } from 'yaml';
 import { fileURLToPath } from 'node:url';
 import { HostSession, hostPaths } from '../dist/src/host.js';
-import { resolveModelsFile } from '../dist/src/config/models-file.js';
+import { resolveAgentDirectories, resolveModelsFile } from '../dist/src/config/models-file.js';
 
 const cwd = process.cwd();
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const models = resolveModelsFile({ cwd });
-const localAgents = resolve(cwd, '.subagents');
-const host = new HostSession({ cwd, agentsDirectory: process.env.SUBAGENT_MCP_AGENTS_DIR ?? (existsSync(localAgents) ? localAgents : resolve(root, '.subagents')), modelsFile: models.path, modelsFileChecked: models.checked, scriptPath: resolve(root, 'dist/src/server.js') });
+const host = new HostSession({ cwd, ...resolveAgentDirectories({ cwd }), modelsFile: models.path, modelsFileChecked: models.checked, scriptPath: resolve(root, 'dist/src/server.js') });
 const rl = createInterface({ input: stdin, output: stdout });
 await host.connect();
 let dashboardUnavailable = false;

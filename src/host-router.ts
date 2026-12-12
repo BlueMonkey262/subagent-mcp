@@ -805,12 +805,14 @@ class HostRouter {
     }
     const views = await this.#views({ tolerateErrors: true });
     if (this.#shuttingDown || this.#transition) return;
-    if (this.#attached() > 0 && views.some(entry => entry.view.pendingNotifications && this.#workers.has(entry.lane.id))) {
+    // A draining worker can retire after a failed send. Retry its archived queue even
+    // when the consumer stayed connected across the cutover.
+    if (this.#attached() > 0 && views.some(entry => entry.view.pendingNotifications)) {
       await this.#flushNotifications();
     }
     if (this.#shuttingDown || this.#transition) return;
     for (const { lane, view } of views) {
-      if (lane.id === this.#manifest.active || view.busy) continue;
+      if (lane.id === this.#manifest.active || view.busy || (view.pendingNotifications && this.#attached() > 0)) continue;
       const worker = this.#workers.get(lane.id);
       if (!worker || worker.inFlight > 0 || worker.retiring) continue;
       worker.retiring = this.#retire(worker);

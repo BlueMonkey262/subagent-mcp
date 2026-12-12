@@ -77,6 +77,21 @@ test("notifier stays silent for non-Claude-Code clients and emits a channel even
   assert.match(sent[0]?.params.content ?? "", /completed\.\ndone$/);
 });
 
+test("a Claude proxy retries rejected sends but coalesces duplicate failure broadcasts per turn", async () => {
+  let attempts = 0;
+  const notify = createChannelNotifier({
+    getClientVersion: () => ({ name: "claude-code" }),
+    notification: async () => { if (++attempts === 1) throw new Error("closed"); },
+  } as never);
+  const failure = { agent_id: "alt", turn: 2, backend: "codex", status: "failed" };
+  await assert.rejects(notify(failure), /closed/);
+  await Promise.all([notify(failure), notify(failure)]);
+  await notify(failure);
+  assert.equal(attempts, 2);
+  await notify({ ...failure, turn: 3 });
+  assert.equal(attempts, 3);
+});
+
 test("formatChannelEvent truncates long results, includes approval details, and keeps meta keys valid", () => {
   const long = formatChannelEvent({ agent_id: "a1", name: "worker", backend: "codex", status: "completed", result: "x".repeat(5_000) });
   assert.match(long.content, /\[truncated\]$/);
