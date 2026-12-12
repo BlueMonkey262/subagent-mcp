@@ -1345,15 +1345,18 @@ export class Supervisor {
       }
       transition.launching = true;
       try { this.#assertModelAllowed(record.backend, record.model); } catch (error) { record.release(); throw error; }
-      const previousState = record.state;
-      const previousThread = record.meta.codexThread;
+      try {
+        await this.#deliverResume(record, adapter, input.prompt, input.effort ?? record.effort, input.timeout,
+          input.allow_agent_definition_change === true);
+      } catch (error) {
+        record.release();
+        throw error;
+      }
       if (input.codexThread === undefined) delete record.meta.codexThread;
       else record.meta.codexThread = input.codexThread;
       record.state = "running";
       record.timedOut = false;
-      this.#clearLastError(record);
       record.detached = input.run_in_background === true;
-      delete record.result;
       record.updatedAt = new Date().toISOString();
       record.heartbeatAt = record.updatedAt;
       record.staleProbes = 0;
@@ -1361,18 +1364,6 @@ export class Supervisor {
       if (!record.pumping) {
         record.pumping = true;
         this.#pump(record, adapter);
-      }
-      try {
-        await this.#deliverResume(record, adapter, input.prompt, input.effort ?? record.effort, input.timeout,
-          input.allow_agent_definition_change === true);
-      } catch (error) {
-        record.release();
-        record.state = previousState;
-        if (previousThread === undefined) delete record.meta.codexThread;
-        else record.meta.codexThread = previousThread;
-        record.updatedAt = new Date().toISOString();
-        void this.#writeSnapshot().catch(() => undefined);
-        throw error;
       }
     } finally {
       delete record.resuming;
@@ -1402,7 +1393,6 @@ export class Supervisor {
     // the current turn ends, by which time the policy may have changed.
     this.#assertConfigValid();
     this.#assertModelAllowed(record.backend, record.model);
-    this.#clearLastError(record);
     const resolved = this.#registry.resolveAgent({
       agent: record.agentConfig,
       model: record.model,
@@ -1410,21 +1400,8 @@ export class Supervisor {
       ...(effort === undefined ? {} : { reasoningEffort: effort }),
     });
     const definition = await this.#captureAgentDefinition(resolved, record.cwd, record.meta.agentDefinition, allowDefinitionChange);
-    if (definition !== undefined) record.meta.agentDefinition = definition;
     const childEnv = childDepthEnv(process.env);
     const timeoutSeconds = timeout ?? resolved.timeout ?? record.timeoutSeconds;
-    record.timeoutSeconds = timeoutSeconds;
-    record.timedOut = false;
-    if (resolved.reasoningEffort !== undefined) record.effort = resolved.reasoningEffort;
-    record.meta.turn += 1;
-    delete record.result;
-    delete record.usage;
-    // A new turn starts clean: an error from the previous turn (for example a permission denial)
-    // must not stick to this resume, including when #pump delivers a queued message. #deliverResume
-    // already cleared `lastError`/`lastErrorTurn` up front, so only the persistence flag is left.
-    delete record.lastErrorPersists;
-    delete record.meta.structured;
-    delete record.meta.validation_errors;
     const resumed = await adapter.resume({
       agentId: record.id,
       prompt: prompt + (record.meta.schema ? '\nReturn only JSON matching this schema: ' + JSON.stringify(record.meta.schema) : ''),
@@ -1442,6 +1419,18 @@ export class Supervisor {
       ...(timeoutSeconds === null ? {} : { timeoutMs: timeoutSeconds * 1000 }),
       ...(resolved.reasoningEffort === undefined ? {} : { reasoningEffort: resolved.reasoningEffort }),
     });
+    // Publish the next turn only after the backend accepts it.
+    this.#clearLastError(record);
+    if (definition !== undefined) record.meta.agentDefinition = definition;
+    record.timeoutSeconds = timeoutSeconds;
+    record.timedOut = false;
+    if (resolved.reasoningEffort !== undefined) record.effort = resolved.reasoningEffort;
+    record.meta.turn += 1;
+    delete record.result;
+    delete record.usage;
+    delete record.lastErrorPersists;
+    delete record.meta.structured;
+    delete record.meta.validation_errors;
     (record.turnIds ??= new Map()).set(resumed.turnId, record.meta.turn);
     record.currentTurnId = resumed.turnId;
     this.#usage.recordResume(record.backend, record.model);
@@ -1606,6 +1595,8 @@ export class Supervisor {
     void (async () => {
       try {
         for await (const event of adapter.events(record.id, { since: record.cursor })) {
+          // Some adapters emit their first events before resume() returns the receipt.
+          if (record.resuming?.launching) await record.resuming.done;
           record.cursor = event.sequence;
           const errorData = event.type === "error" ? this.#classifiedError(record, event.data) : undefined;
           this.#events.append({ type: event.type, agentId: record.id, backend: event.backend, data: errorData ?? event.data } as never);
@@ -1728,10 +1719,10 @@ export class Supervisor {
                 continue;
               }
               try {
-                if (pending.codexThread === undefined) delete record.meta.codexThread;
-                else record.meta.codexThread = pending.codexThread;
                 await this.#deliverResume(record, adapter, pending.prompt, pending.effort, pending.timeout,
                   pending.allowDefinitionChange === true);
+                if (pending.codexThread === undefined) delete record.meta.codexThread;
+                else record.meta.codexThread = pending.codexThread;
               } catch (error) {
                 // Every supervisor error (a blocked model/config, an Antigravity definition change,
                 // etc.) is a real refusal for the queued message, not a broken event stream. The

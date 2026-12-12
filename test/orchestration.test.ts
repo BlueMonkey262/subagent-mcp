@@ -225,3 +225,14 @@ test('simultaneous resumes acquire only one slot and launch only one turn', asyn
   assert.equal(adapter.resumeRequests.length, 1);
   await supervisor.stopAgent(agent);
 });
+
+test('a refused backend resume preserves the last accepted turn', async () => {
+  const { supervisor, adapter } = fixture();
+  const agent = String((await supervisor.spawnAgent({ ...spawn, result_schema: { type: 'object' } })).agent_id);
+  adapter.emit(agent, 'turn.completed', { turnId: 'first', status: 'completed', finalText: '{"ok":true}', usage: { costUsd: 2 } });
+  await supervisor.waitForAgents([agent]);
+  const before = supervisor.getAgentResult(agent);
+  adapter.resume = async () => { throw new Error('refused'); };
+  await assert.rejects(supervisor.sendMessage({ agent, prompt: 'again' }), /refused/);
+  assert.deepEqual(supervisor.getAgentResult(agent), before);
+});
