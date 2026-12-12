@@ -437,8 +437,8 @@ against the repository, tests, and the operator's actual request.
   safety heuristics and `permission.default` decide, and anything escalated waits for
   `resolve_approval`. Unlike the CLI transport, per-command rules work here. Every shell command
   is checked (Vibe's own command allowlist is emptied for the process), and a tool named by a deny
-  rule is made to ask too; reads otherwise run unasked. `allow_for_session` maps to Vibe's
-  session-only grant, never its "always allow", which Vibe saves to its config. The model is set
+  rule is made to ask too; reads otherwise run unasked. The bridge keeps exact session grants locally
+  and sends Vibe a one-time approval for each matching request. The model is set
   per process (`VIBE_ACTIVE_MODEL`), so `~/.vibe/config.toml` is never written. ACP agent ids start
   with `acp:` and keep their transport for life. `vibeMaxPriceUsd` and `effort` are refused.
   See [`docs/protocol/vibe-acp.md`](docs/protocol/vibe-acp.md).
