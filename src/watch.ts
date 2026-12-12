@@ -3,7 +3,7 @@ import { open, stat } from "node:fs/promises";
 import { HostClient, hostPaths } from "./host.js";
 
 /**
- * One line of `.subagents/memory/sessions.json.results.jsonl`: a turn that settled. The file is
+ * One line of `<state>/sessions.json.results.jsonl`: a turn that settled. The file is
  * append-only; a turn can appear more than once (a provisional entry on a fatal error, then the
  * complete one), and the last line for an `agent_id` and `turn` wins. Fields are only ever added.
  */

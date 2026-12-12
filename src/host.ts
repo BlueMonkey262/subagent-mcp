@@ -32,7 +32,9 @@ import type { ListAgentsInput, AgentSnapshot, SendMessageInput, SpawnAgentInput,
 import { Supervisor as SupervisorClass } from "./supervisor.js";
 import { EnsembleManager } from "./ensemble/manager.js";
 import { RoutingHistory } from "./routing/history.js";
-import { ensureProjectMemoryIgnored } from "./storage/routing.js";
+import { projectState, privateDirectory } from "./storage/private.js";
+import { z } from "zod";
+import { TOOL_CATALOG } from "./tool-catalog.js";
 import { checkForUpdate } from "./update-check.js";
 import { UsageLedger } from "./usage.js";
 
@@ -205,7 +207,7 @@ export interface HostPaths {
 }
 
 export function hostPaths(cwd: string): HostPaths {
-  const directory = join(resolve(cwd), ".subagents", "memory");
+  const directory = projectState(cwd);
   // Hash the canonical path: on macOS /tmp and /var are symlinks into /private, and a spawned
   // host's process.cwd() reports the resolved path, so the client must hash the same string.
   const hash = createHash("sha256").update(canonicalPath(cwd)).digest("hex").slice(0, 16);
@@ -403,7 +405,7 @@ export async function connectHost(options: {
   readonly scriptPath: string;
 }): Promise<HostClient> {
   const paths = hostPaths(options.cwd);
-  await mkdir(paths.directory, { recursive: true });
+  await privateDirectory(paths.directory);
   const existing = await connectCompatibleHost(paths.socketPath);
   if (existing.client !== undefined) {
     if (existing.pid !== undefined) await refreshLockForOwner(paths.lockPath, existing.pid);
@@ -729,7 +731,7 @@ export async function runHost(): Promise<void> {
   const models = resolveModelsFile({ cwd });
   const modelsFileChecked = parseModelsFileChecked(process.env[MODELS_FILE_CHECKED_ENV]) ?? models.checked;
   const paths = hostPaths(cwd);
-  await mkdir(paths.directory, { recursive: true });
+  await privateDirectory(paths.directory);
 
   const firstProbe = await probeHost(paths.socketPath);
   if (firstProbe.state === "live") {
@@ -758,8 +760,6 @@ export async function runHost(): Promise<void> {
     modelsFileChecked,
   });
   await live.reload();
-  // Sessions, the lock and the usage ledger live in .subagents/memory; keep it out of the user's git.
-  await ensureProjectMemoryIgnored(cwd).catch(() => undefined);
   const usage = new UsageLedger(paths.usagePath);
   await usage.load();
   const claude = new ClaudeAdapter();
@@ -822,14 +822,8 @@ export async function runHost(): Promise<void> {
     supervisor.setCapacityConfig(live.perBackendConcurrency(), live.perModelConcurrency());
     supervisor.checkLiveness();
   });
-  supervisor.restore(await readSnapshot(paths.snapshotPath));
-  let pending: any[] = [];
-  let undeliveredPings: unknown = [];
-  try {
-    const snapshot: any = JSON.parse(await readFile(paths.snapshotPath, 'utf8'));
-    pending = snapshot.pending ?? [];
-    undeliveredPings = snapshot.undeliveredPings ?? [];
-  } catch(error) { if (!isErrno(error, 'ENOENT')) throw error; }
+  const { agents, pending, undeliveredPings } = await readSnapshot(paths.snapshotPath);
+  supervisor.restore(agents);
   // Load queued state into memory before persistence is enabled: an interrupted startup must not
   // write an empty snapshot over the pending tasks and pings still on disk.
   supervisor.restoreUndeliveredPings(undeliveredPings);
@@ -1167,11 +1161,16 @@ async function dispatch(supervisor: Supervisor, method: string, params: unknown,
     case "list_agents":
       return supervisor.sessionView(input as ListAgentsInput);
     case "get_dashboard":
-      return buildDashboard(supervisor, context.ensembles, {
+      let latest: string | null = null;
+      try {
+        const info = JSON.parse(await readFile(join(projectState(process.cwd()), "update.json"), "utf8"));
+        if (info.available && typeof info.latest === "string") latest = info.latest;
+      } catch { /* optional cache */ }
+      return { latest, ...buildDashboard(supervisor, context.ensembles, {
         since: typeof input["since"] === "string" ? input["since"] : undefined,
         recent: typeof input["recent"] === "number" ? input["recent"] : undefined,
         ensembles: typeof input["ensembles"] === "number" ? input["ensembles"] : undefined,
-      });
+      }) };
     case "get_agent_diff":
       return supervisor.agentDiff(requiredString(input, "agent"), typeof input["max_chars"] === "number" ? input["max_chars"] : undefined);
     case "list_agent_configs": return supervisor.listAgentConfigs();
@@ -1409,15 +1408,32 @@ async function waitForHost(socketPath: string): Promise<HostClient> {
   );
 }
 
-async function readSnapshot(path: string): Promise<readonly AgentSnapshot[]> {
-  try {
-    const parsed: unknown = JSON.parse(await readFile(path, "utf8"));
-    if (!isRecord(parsed) || parsed["version"] !== 1 || !Array.isArray(parsed["agents"])) return [];
-    return parsed["agents"].filter(isSnapshot);
-  } catch (error) {
-    if (isErrno(error, "ENOENT")) return [];
-    return [];
+const savedTask = z.strictObject({
+  id: z.string().min(1), created_at: z.iso.datetime(), updated_at: z.iso.datetime().optional(),
+  state: z.enum(["queued", "starting", "completed", "blocked", "interrupted"]),
+  input: z.strictObject({
+    ...TOOL_CATALOG.find(tool => tool.name === "spawn_agent")!.inputSchema,
+    codexThread: z.uuid().optional(),
+  }),
+  dependencies: z.array(z.strictObject({ agent: z.string().min(1), turn: z.number().int().positive() })),
+  start_at: z.iso.datetime().optional(), notify: z.enum(["always", "never", "on_failure"]).optional(),
+  result: z.record(z.string(), z.unknown()).optional(),
+});
+
+export async function readSnapshot(path: string) {
+  let data: string;
+  try { data = await readFile(path, "utf8"); }
+  catch (error) {
+    if (isErrno(error, "ENOENT")) return { agents: [], pending: [], undeliveredPings: [] };
+    throw error;
   }
+  // Fail closed, leaving malformed state intact for inspection instead of overwriting it.
+  const parsed = z.strictObject({
+    version: z.literal(1), agents: z.array(z.custom<AgentSnapshot>(isSnapshot)),
+    pending: z.array(savedTask).default([]),
+    undeliveredPings: z.array(z.record(z.string(), z.unknown())).default([]),
+  }).parse(JSON.parse(data));
+  return { ...parsed, pending: parsed.pending as unknown as Parameters<Supervisor["restorePending"]>[0] };
 }
 
 function isSnapshot(value: unknown): value is AgentSnapshot {

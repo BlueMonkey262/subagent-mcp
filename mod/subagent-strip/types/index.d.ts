@@ -56,7 +56,7 @@ export type PanelState = {
   detail: string[]
   detailFor: string | null
   confirm: PanelConfirm
-  /** Newer release from .subagents/memory/update.json, if any. */
+  /** Newer release from <state>/update.json, if any. */
   updateAvailable: string | null
   /** Result of the last action, or why the server is not answering. */
   message: string

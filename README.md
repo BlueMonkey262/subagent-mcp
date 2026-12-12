@@ -5,6 +5,14 @@ subagents across seven backends: Claude Code, Codex, OpenCode, Google Antigravit
 Cursor Agent CLI, the GitHub Copilot CLI, and Mistral Vibe. All seven have been exercised live
 against their installed CLIs (Vibe's contract: [`docs/protocol/vibe.md`](docs/protocol/vibe.md)).
 
+## Runtime state
+
+`<state>` means `$XDG_STATE_HOME/subagent-mcp/projects/<key>` (default state home `~/.local/state`).
+The key is the first 32 hex digits of SHA-256 of the canonical project path.
+Run `subagent-mcp state-path` from the project to locate it. Finish active work before upgrading.
+Old checkout-local sessions and schedules are intentionally left untouched and never imported.
+Review and reschedule any outstanding jobs. Invalid private snapshots stop startup for inspection.
+
 ## Setup
 
 Follow [`SETUP.md`](SETUP.md), or point Claude Code at this repo and ask it to **"set up subagent-mcp"**.
@@ -243,7 +251,7 @@ call and reads one compact summary instead of one report per agent.
   delivered (no session connected) is retried after the next tool call.
   Member approval requests still arrive individually with their original `request_id`;
   `resolve_approval` returns immediately for a member instead of blocking on its turn.
-- **Durability.** Each ensemble is saved in `.subagents/memory/ensembles/<id>.json` and reloaded by a
+- **Durability.** Each ensemble is saved in `<state>/ensembles/<id>.json` and reloaded by a
   restarted host. A member whose launch was in flight when the host stopped is adopted if the agent
   exists and otherwise marked failed; it is never relaunched. Starting an ensemble identical to one
   still running returns the running one unless `allow_duplicate` is set. An ensemble has at most 12
@@ -283,7 +291,7 @@ Each candidate gets an explainable score from:
 - **Load**: a small penalty per agent already active on the backend.
 
 Every member's outcome (backend, model, category, validity, duration, reported cost and tokens) is
-appended to `.subagents/memory/routing-history.jsonl`. The start response (and `dry_run`) lists each
+appended to `<state>/routing-history.jsonl`. The start response (and `dry_run`) lists each
 pick with its score and the reasons, and `get_ensemble` with `detail: "members"` shows the full
 selection report including rejected candidates. `test/routing.test.ts` includes a seeded simulation
 in which the router, learning from its own history, matches or beats a fixed configured model.
@@ -377,7 +385,7 @@ against the repository, tests, and the operator's actual request.
   tracked `.example` template (the project's, then the install's); an existing file is never
   overwritten. It validates the frontmatter name, records the SHA-256,
   source path, tools and portability in the agent result/listing, and writes an exact copy to
-  `.subagents/memory/antigravity-agents/<sha256>.md`. A definition that changes between turns
+  `<state>/antigravity-agents/<sha256>.md`. A definition that changes between turns
   refuses resume with `ANTIGRAVITY_AGENT_CHANGED` unless `allow_agent_definition_change: true`
   is passed. See [`docs/protocol/antigravity.md`](docs/protocol/antigravity.md) for the verified
   protocol and outstanding live-acceptance probes.
@@ -498,7 +506,7 @@ against the repository, tests, and the operator's actual request.
   marks refused roster and live entries `blocked` with `blocked_by`; it skips live queries for disabled
   backends. `list_agent_configs` marks configs on a disabled backend or pinned to a blocked model.
 - **Usage.** `list_models` includes per-backend and per-model counters (spawns, resumes, turns,
-  failures, timeouts, tokens, cost), persisted under `.subagents/memory/`. Optional `allowances`
+  failures, timeouts, tokens, cost), persisted under `<state>/`. Optional `allowances`
   in `models.yaml` produce a `remaining` object (allowance minus observed usage).
 - **Per-agent token counts.** `list_agents` reports each agent's `cumulative_usage`: its finished
   turns plus the turn in progress. Claude, Codex and OpenCode 2.x report usage mid-turn (as
@@ -561,7 +569,7 @@ against the repository, tests, and the operator's actual request.
 When update checks are enabled, the host looks up the latest GitHub release of
 `BlueMonkey262/subagent-mcp` via the public API (a normal request; nothing else is sent). A result, including
 "no release yet", is cached for 24 hours; a failed request (offline, rate limit) retries on the next
-host start. The result is cached at `<project>/.subagents/memory/update.json`. The status line shows a dim
+host start. The result is cached at `<state>/update.json`. The status line shows a dim
 notice when a newer release is available. Nothing is updated automatically. Opt out with
 `SUBAGENT_MCP_UPDATE_CHECK=0` (or `false`); that also removes the cached notice. To update: `git fetch --tags`, `git checkout <tag>`, then
 `npm ci && npm run build`, and restart. Rebuilding in a live checkout can drop a running session's host
@@ -653,7 +661,7 @@ wake-up through ordinary background commands. Run them from the project director
   settle, starting from now unless `--all` or `--since` is given; `--full` prints log entries
   unchanged. Approval requests are not in the log: use `wait` (or `list_agents`) for those.
 
-**Results log format.** `.subagents/memory/sessions.json.results.jsonl` is a supported interface.
+**Results log format.** `<state>/sessions.json.results.jsonl` is a supported interface.
 Each line is one JSON object for a turn that settled, appended before any completion ping:
 
 | Field | Meaning |
@@ -699,7 +707,7 @@ For example, to run a migration review overnight:
 Choose `notify` per job: `always` (default) pings when the agent completes, fails, or is
 interrupted; `on_failure` only pings for failures and interruptions; `never` suppresses all
 completion pings. A `needs_approval` ping is always sent, because the agent is blocked.
-Scheduled tasks and dependency queues are persisted in `.subagents/memory/sessions.json`, so
+Scheduled tasks and dependency queues are persisted in `<state>/sessions.json`, so
 they survive a host restart. The host writes a final snapshot on shutdown, and the replacement
 host restores the queue and re-arms each timer. `list_agents` shows their `start_at` and
 `notify`; `restart_host` reports `scheduled_tasks_preserved`. Queued completion pings persist

@@ -92,10 +92,15 @@ try:
 except Exception:
     pass
 
+def project_state(directory):
+    root = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    key = hashlib.sha256(os.path.realpath(directory).encode()).hexdigest()[:32]
+    return os.path.join(root, "subagent-mcp", "projects", key)
+
 saved = {}
 for d in here:
     try:
-        path = os.path.join(d, ".subagents", "memory", "sessions.json")
+        path = os.path.join(project_state(d), "sessions.json")
         saved.update({x["id"]: x for x in json.load(open(path))["agents"]})
     except Exception:
         pass
@@ -149,7 +154,7 @@ if os.environ.get("SUBAGENT_MCP_UPDATE_CHECK", "").strip().lower() not in ("0", 
     running = _running_version()
     for d in here:
         try:
-            data = json.load(open(os.path.join(d, ".subagents", "memory", "update.json")))
+            data = json.load(open(os.path.join(project_state(d), "update.json")))
             current, latest = _ver(data.get("current")), _ver(data.get("latest"))
             if current is None or latest is None or latest <= current:
                 continue  # `available` is derived from the versions, not trusted
