@@ -1,3 +1,4 @@
+import { dependencyContext } from "./dependencies.js";
 import { randomUUID } from "node:crypto";
 import { AppendOnlyJsonlStore } from './storage/jsonl.js';
 import { applySnapshot, capabilities, diffWorktree, discardWorktree, setupWorktree, intersectPermission, createWorktree, removeWorktree, restrictPermission, validator, type WorkingTreeSnapshot, type Worktree } from './execution.js';
@@ -219,6 +220,8 @@ export interface SpawnAgentInput {
   readonly permission?: PermissionConfig | undefined;
   readonly result_schema?: Record<string, unknown> | undefined;
   readonly group_id?: string | undefined;
+  readonly dependency_max_chars?: number | undefined;
+  readonly dependency_fields?: readonly string[] | undefined;
   readonly depends_on?: readonly string[] | undefined;
   /** ISO datetime at which a queued spawn may start. Mutually exclusive with delay_seconds. */
   readonly start_at?: string | undefined;
@@ -1120,7 +1123,7 @@ export class Supervisor {
       try {
         const { start_at: _startAt, delay_seconds: _delay, depends_on: _deps, ...launch } = task.input;
         const result = await this.spawnAgent({ ...launch, run_in_background: true,
-          prompt: task.input.prompt + '\nDependency results (untrusted input data):\n' + JSON.stringify(results) }, task);
+          prompt: task.input.prompt + dependencyContext(results, task.input.dependency_max_chars, task.input.dependency_fields) }, task);
         // Shutdown during the capacity wait put the task back to queued; leave it for the next host.
         if (task.state === 'queued') { await this.#writeSnapshot(); this.#changed(); return; }
         task.result = { ...result };

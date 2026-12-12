@@ -23,3 +23,15 @@ test("backend environments filter credentials and host flags even with overrides
       { PATH: "/bin", OPENAI_API_KEY: "b", EXTRA: "c", SUBAGENT_MCP_DEPTH: "2" });
   } finally { process.env = old; }
 });
+
+import { dependencyContext } from "../src/dependencies.js";
+test("dependency context shares one budget, selects fields and preserves source references", () => {
+  const rows = ["a", "b"].map(agent_id => ({ agent_id, turn: 1, result: "duplicate",
+    structured_result: { blob: "x".repeat(10_000), other: "omit this" } }));
+  const context = dependencyContext(rows, 512, ["blob"]);
+  assert.ok(context.length <= 512);
+  assert.match(context, /"a".*truncated/);
+  assert.match(context, /"b".*truncated/);
+  assert.doesNotMatch(context, /duplicate|omit this/);
+  assert.equal(dependencyContext([]), "");
+});

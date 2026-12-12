@@ -817,3 +817,8 @@ with one copy of the answer. Validated JSON takes precedence over text. Set `raw
 for the text representation or `full_history: true` for complete paginated turns.
 The default `turns` array contains metadata. Clients using `selected_result` should
 read the top-level fields instead.
+
+Scheduled dependencies share a 12,000-character budget, configurable with
+`dependency_max_chars` (512–100,000). Use `dependency_fields` to select structured fields.
+Truncated entries include source references. When even references cannot fit, the prompt
+reports how many results were omitted.

@@ -64,6 +64,8 @@ export const TOOL_CATALOG: readonly ToolDefinition[] = [
       run_in_background: z.boolean().optional().describe("Return immediately instead of blocking to completion"),
       isolation: z.enum(['none','worktree']).optional().describe('Managed Git worktree; does not enforce filesystem confinement. Starts from committed HEAD.'),
       group_id: z.string().optional(),
+      dependency_max_chars: z.number().int().min(512).max(100000).optional().describe("Aggregate prerequisite context budget, default 12000 characters"),
+      dependency_fields: z.array(z.string()).min(1).optional().describe("Include only these top-level fields of structured prerequisites"),
       depends_on: z.array(z.string()).min(1).optional().describe('Existing agent IDs/names; pins their current turns and queues until successful'),
       start_at: z.iso.datetime().optional().describe(
         "ISO datetime at which a queued spawn may start. Mutually exclusive with delay_seconds; must be in the " +
