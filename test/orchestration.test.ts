@@ -202,3 +202,15 @@ test('journal replay repairs crash tails and recovers completion before snapshot
   assert.equal((restored.getAgentResult(id) as Record<string, unknown>).result, 'recovered');
   assert.ok((await readFile(path + '.results.jsonl', 'utf8')).endsWith('\n'));
 });
+
+test('parallel and scheduled spawns reserve explicit names before yielding', async () => {
+  const { supervisor, adapter } = fixture();
+  const launch = () => supervisor.spawnAgent({ ...spawn, name: 'Same' });
+  const outcomes = await Promise.allSettled([launch(), launch()]);
+  assert.equal(outcomes.filter(x => x.status === 'fulfilled').length, 1);
+  assert.equal(adapter.spawnRequests.length, 1);
+  const later = await supervisor.spawnAgent({ ...spawn, name: 'Later', delay_seconds: 60 });
+  await assert.rejects(supervisor.spawnAgent({ ...spawn, name: 'Later' }), /already in use/);
+  await supervisor.stopAgents([String(later.agent_id)]);
+  await supervisor.spawnAgent({ ...spawn, name: 'Later' });
+});

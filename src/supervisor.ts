@@ -378,6 +378,7 @@ export class Supervisor {
   readonly #providers = new Map<string, ProviderGate>();
   readonly #approvals: ApprovalCoordinator;
   readonly #agents = new Map<string, AgentRecord>();
+  readonly #reservedNames = new Set<string>();
   readonly #names = new Map<string, string>();
   readonly #events = new EventBuffer();
   readonly #onDetachedSettled: ((result: Readonly<Record<string, unknown>>) => void) | undefined;
@@ -893,7 +894,7 @@ export class Supervisor {
     if (input.permission && resolved.backend !== 'claude') throw new SupervisorError('This backend cannot enforce per-spawn permission restrictions');
     restrictPermission(resolved.permission, input.permission);
     this.#requireAdapter(resolved.backend);
-    if (input.name !== undefined && this.#names.has(input.name)) {
+    if (input.name !== undefined && this.#nameTaken(input.name)) {
       throw new SupervisorError(`Agent name "${input.name}" is already in use by an active or completed agent`, { name: input.name });
     }
     return { backend: resolved.backend, model: resolved.model, agentConfig: resolved.name };
@@ -1139,17 +1140,29 @@ export class Supervisor {
     if (input.result_schema) validator.compile(input.result_schema);
     if (input.permission && resolved.backend !== 'claude') throw new SupervisorError('This backend cannot enforce per-spawn permission restrictions');
     const permission = restrictPermission(resolved.permission, input.permission);
+    if (input.name !== undefined && this.#nameTaken(input.name, task)) {
+      throw new SupervisorError(`Agent name "${input.name}" is already in use by an active or completed agent`, { name: input.name });
+    }
     if (startAt !== undefined || input.depends_on?.length) {
       const { start_at: _startAt, delay_seconds: _delay, ...rest } = input;
       return this.#schedule({ ...rest, notify, ...(startAt === undefined ? {} : { start_at: startAt }) });
     }
     const adapter = this.#requireAdapter(resolved.backend);
-    if (input.name !== undefined && this.#names.has(input.name)) {
-      throw new SupervisorError(`Agent name "${input.name}" is already in use by an active or completed agent`, {
-        name: input.name,
-      });
+    if (input.name !== undefined) this.#reservedNames.add(input.name);
+    try {
+      return await this.#launch(input, resolved, adapter, permission, notify, task);
+    } finally {
+      if (input.name !== undefined) this.#reservedNames.delete(input.name);
     }
+  }
 
+  #nameTaken(name: string, owner?: PendingTask): boolean {
+    return this.#names.has(name) || this.#reservedNames.has(name) || [...this.#pending.values()].some(
+      task => task !== owner && (task.state === "queued" || task.state === "starting") && task.input.name === name);
+  }
+
+  async #launch(input: SpawnAgentInput, resolved: ReturnType<AgentConfigSource["resolveAgent"]>,
+    adapter: BackendAdapter, permission: PermissionConfig, notify: NotifyMode, task?: PendingTask): Promise<Readonly<Record<string, unknown>>> {
     const childEnv = childDepthEnv(process.env);
     const timeoutSeconds = input.timeout ?? resolved.timeout ?? null;
     const release = await this.#acquireCapacity(resolved.backend, resolved.model);
@@ -2494,9 +2507,14 @@ export class Supervisor {
     }
     const isLive = (record: AgentRecord) => record.state === "starting" || record.state === "running" || record.state === "needs_approval";
     const pick = <T>(items: readonly T[]): T => items[Math.floor(Math.random() * items.length)]!;
-    const fresh = AGENT_NAMES.filter((name) => !holders.has(name.toLowerCase()) && !reservedNames?.has(name.toLowerCase()));
+    const reserved = new Set(reservedNames);
+    for (const name of this.#reservedNames) reserved.add(name.toLowerCase());
+    for (const task of this.#pending.values()) {
+      if (task.input.name && (task.state === "queued" || task.state === "starting")) reserved.add(task.input.name.toLowerCase());
+    }
+    const fresh = AGENT_NAMES.filter((name) => !holders.has(name.toLowerCase()) && !reserved.has(name.toLowerCase()));
     if (fresh.length > 0) return { name: pick(fresh) };
-    const candidates = AGENT_NAMES.filter((name) => !(holders.get(name.toLowerCase()) ?? []).some(isLive));
+    const candidates = AGENT_NAMES.filter((name) => !reserved.has(name.toLowerCase()) && !(holders.get(name.toLowerCase()) ?? []).some(isLive));
     if (candidates.length > 0) {
       const name = pick(candidates);
       const previous = holders.get(name.toLowerCase()) ?? [];
@@ -2508,7 +2526,7 @@ export class Supervisor {
     }
     for (let suffix = 2; ; suffix += 1) {
       const candidate = `${AGENT_NAMES[0]}-${suffix}`;
-      if (!holders.has(candidate.toLowerCase())) return { name: candidate };
+      if (!holders.has(candidate.toLowerCase()) && !reserved.has(candidate.toLowerCase())) return { name: candidate };
     }
   }
 
