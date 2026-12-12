@@ -6,7 +6,7 @@ import { existsSync } from 'node:fs';
 import { readFile, writeFile, copyFile } from 'node:fs/promises';
 import { parseDocument } from 'yaml';
 import { fileURLToPath } from 'node:url';
-import { HostSession } from '../dist/src/host.js';
+import { HostSession, hostPaths } from '../dist/src/host.js';
 import { resolveModelsFile } from '../dist/src/config/models-file.js';
 
 const cwd = process.cwd();
@@ -26,7 +26,7 @@ async function dashboard(since) {
     if (dashboardUnavailable && Date.now() < dashboardRetryAt) return await host.call('list_agents', {}, 10000);
     dashboardUnavailable = false;
     let updateAvailable;
-    try { const update = JSON.parse(await readFile(resolve(cwd, '.subagents/memory/update.json'), 'utf8')); if (update.available) updateAvailable = update.latest ?? true; }
+    try { const update = JSON.parse(await readFile(resolve(hostPaths(cwd).directory, 'update.json'), 'utf8')); if (update.available) updateAvailable = update.latest ?? true; }
     catch { /* No cached update status yet. */ }
     const changed = updateAvailable !== lastUpdate;
     lastUpdate = updateAvailable;
@@ -106,7 +106,7 @@ try {
     if (cmd === 'setup') { console.log(`Copy into Codex: Run the subagent-mcp setup interview for this project. Follow ${resolve(root, 'SETUP.md')}; inspect available models and agent configs, ask my preferences, and propose configuration changes before writing them.`); continue; }
     if (cmd === 'update') {
       let info;
-      try { info = JSON.parse(await readFile(resolve(cwd, '.subagents/memory/update.json'), 'utf8')); }
+      try { info = JSON.parse(await readFile(resolve(hostPaths(cwd).directory, 'update.json'), 'utf8')); }
       catch { console.log('Update availability is unknown; the host has not provided a readable update check.'); continue; }
       if (!info.available) { console.log('No update is reported as available.'); continue; }
       console.log(`Copy into Codex: Update subagent-mcp${typeof info.latest === 'string' ? ` to ${info.latest}` : ''} by following ${resolve(root, 'UPDATING.md')} step by step; verify in a separate worktree first and stop on failure.`);

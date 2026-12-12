@@ -3,7 +3,7 @@ import { open, stat } from "node:fs/promises";
 import { HostClient, hostPaths } from "./host.js";
 
 /**
- * One line of `.subagents/memory/sessions.json.results.jsonl`: a turn that settled. The file is
+ * One line of `<state>/sessions.json.results.jsonl`: a turn that settled. The file is
  * append-only; a turn can appear more than once (a provisional entry on a fatal error, then the
  * complete one), and the last line for an `agent_id` and `turn` wins. Fields are only ever added.
  */
@@ -266,5 +266,5 @@ async function fromLog(options: WaitOptions): Promise<number> {
 }
 
 async function connectExisting(cwd: string): Promise<WaitHost | undefined> {
-  return HostClient.connect(hostPaths(cwd).socketPath, 1_000).catch(() => undefined);
+  return HostClient.connect(hostPaths(cwd).socketPath, 1_000, "observe").catch(() => undefined);
 }

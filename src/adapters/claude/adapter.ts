@@ -1,3 +1,4 @@
+import { backendEnvironment } from "../environment.js";
 import { randomUUID } from "node:crypto";
 import { spawn as nodeSpawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
 
@@ -317,7 +318,7 @@ export class ClaudeAdapter implements BackendAdapter {
       ...args,
     ], {
       cwd: request.cwd,
-      env: { ...process.env, ...this.#options.env, ...request.env },
+      env: backendEnvironment("claude", this.#options.env, request.env),
       shell: false,
       windowsHide: true,
       // Own process group so stop and timeout can reap shells the CLI spawned.
@@ -861,7 +862,7 @@ export function buildClaudeArguments(
   args.push("--permission-mode", mode);
   if (options.settings !== undefined) args.push("--settings", JSON.stringify(options.settings));
   validatePermission(request.permission);
-  if (request.permission.allow.length) args.push("--allowedTools", ...request.permission.allow);
+  // Keep grants in the bridge so sensitive targets can still be escalated.
   if (request.permission.deny.length) args.push("--disallowedTools", ...request.permission.deny);
   return args;
 }

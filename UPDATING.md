@@ -13,7 +13,7 @@ Two rules hold throughout:
 
 ## 1. Preflight
 
-1. Read `<project>/.subagents/memory/update.json` (or call `list_models`, which reports update status).
+1. Call `list_models` for update status or read `update.json` in the directory printed by `subagent-mcp state-path`.
    Note `latest` and the running version in `<repo>/package.json`. If `latest` is not newer, stop.
 2. Read the release notes: `https://github.com/BlueMonkey262/subagent-mcp/releases/tag/v<latest>`.
    Show the person the version change and the notes.

@@ -64,6 +64,8 @@ export const TOOL_CATALOG: readonly ToolDefinition[] = [
       run_in_background: z.boolean().optional().describe("Return immediately instead of blocking to completion"),
       isolation: z.enum(['none','worktree']).optional().describe('Managed Git worktree; does not enforce filesystem confinement. Starts from committed HEAD.'),
       group_id: z.string().optional(),
+      dependency_max_chars: z.number().int().min(512).max(100000).optional().describe("Aggregate prerequisite context budget, default 12000 characters"),
+      dependency_fields: z.array(z.string()).min(1).optional().describe("Include only these top-level fields of structured prerequisites"),
       depends_on: z.array(z.string()).min(1).optional().describe('Existing agent IDs/names; pins their current turns and queues until successful'),
       start_at: z.iso.datetime().optional().describe(
         "ISO datetime at which a queued spawn may start. Mutually exclusive with delay_seconds; must be in the " +
@@ -166,9 +168,9 @@ export const TOOL_CATALOG: readonly ToolDefinition[] = [
   },
   {
     name: "get_agent_result",
-    description: 'Retrieve persisted results and paginated turn history after reconnect or resume',
-    inputSchema: { agent: z.string(), turn: z.number().int().positive().optional(), offset: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(100).optional() },
-    format: "pretty",
+    description: 'Retrieve one result (latest by default) and paginated turn metadata. Set raw for text or full_history for complete turns.',
+    inputSchema: { agent: z.string(), raw: z.boolean().optional(), full_history: z.boolean().optional(), turn: z.number().int().positive().optional(), offset: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(100).optional() },
+    format: "compact",
   },
   {
     name: "get_dashboard",
@@ -221,7 +223,7 @@ export const TOOL_CATALOG: readonly ToolDefinition[] = [
       "returns the agent's next state (completed, another needs_approval, or running).",
     inputSchema: {
       request_id: z.string(),
-      decision: z.enum(["allow", "allow_for_session", "deny"]),
+      decision: z.enum(["allow", "allow_for_session", "deny"]).describe("Session grants cover only identical operations on this agent."),
       message: z.string().optional().describe("Shown to the child when denying"),
     },
     format: "pretty",

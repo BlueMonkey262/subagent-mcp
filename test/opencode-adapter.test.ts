@@ -158,13 +158,13 @@ test("v2: creates a session scoped to the directory, authenticates with Basic, s
   const baseUrl = await fake.listen();
   const adapter = new OpenCodeAdapter({ baseUrl, protocol: "v2", password: PASSWORD, ...fast });
   try {
-    const turn = await adapter.spawn(request({ cwd: "/work/project", model: "openrouter/nvidia/nemotron:free" }));
+    const turn = await adapter.spawn(request({ systemPrompt: "brief report", cwd: "/work/project", model: "openrouter/nvidia/nemotron:free" }));
     assert.equal(turn.agentId, "ses_fake1");
 
     const create = fake.calls.find((call) => call.path === "/api/session");
     assert.deepEqual(create?.body, { location: { directory: "/work/project" }, model: { providerID: "openrouter", id: "nvidia/nemotron:free" } });
     assert.ok(fake.calls.every((call) => call.authorization === BASIC), "every call carries the Basic credentials");
-    assert.ok(fake.calls.some((call) => call.path === "/api/session/ses_fake1/prompt" && (call.body as { text: string }).text === "say hi"));
+    assert.ok(fake.calls.some((call) => call.path === "/api/session/ses_fake1/prompt" && /brief report[\s\S]*say hi/.test((call.body as { text: string }).text)));
     assert.ok(!fake.calls.some((call) => call.path.endsWith("/model")), "no model switch for the model the session was created with");
 
     // The server answers: a tool call that finishes, then text, then idle.

@@ -2,7 +2,7 @@ import type { BackendAdapter } from "../adapters/adapter.js";
 import type { PermissionConfig } from "../config/schema.js";
 import { ApprovalError } from "../core/errors.js";
 import type { PolicyEvaluation } from "./policy.js";
-import { approvalFingerprint, evaluateApprovalPolicy, sessionRuleForRequest } from "./policy.js";
+import { approvalFingerprint, evaluateApprovalPolicy } from "./policy.js";
 import type { ApprovalDecision, ApprovalRequest, ApprovalResolution, ApprovalState } from "./types.js";
 
 export const APPROVAL_WATCHDOG_MS = 240_000;
@@ -47,7 +47,6 @@ export interface ApprovalCoordinatorOptions {
 export class ApprovalCoordinator {
   readonly #entries = new Map<string, PendingEntry>();
   readonly #sessionAllows = new Map<string, Set<string>>();
-  readonly #sessionRules = new Map<string, Set<string>>();
   readonly #adapterFor: (request: ApprovalRequest) => BackendAdapter;
   readonly #watchdogMs: number;
   readonly #clock: Clock;
@@ -71,17 +70,10 @@ export class ApprovalCoordinator {
     return new Set(this.#sessionAllows.get(agentId));
   }
 
-  sessionRules(agentId: string): ReadonlySet<string> {
-    return new Set(this.#sessionRules.get(agentId));
-  }
-
-  async route(request: ApprovalRequest, permission: PermissionConfig, enforceDefault = false): Promise<RoutedApproval> {
+  async route(request: ApprovalRequest, permission: PermissionConfig): Promise<RoutedApproval> {
     const sessionFingerprints = this.#sessionAllows.get(request.agentId);
-    const sessionRules = this.#sessionRules.get(request.agentId);
     const evaluation = evaluateApprovalPolicy(request, permission, {
-      enforceDefault,
       ...(sessionFingerprints === undefined ? {} : { sessionFingerprints }),
-      ...(sessionRules === undefined ? {} : { sessionRules }),
     });
     if (evaluation.decision === "escalate") {
       return { status: "pending", state: this.park(request), evaluation };
@@ -153,7 +145,7 @@ export class ApprovalCoordinator {
 
     const resolution: ApprovalResolution = {
       requestId,
-      decision,
+      decision: decision === "allow_for_session" ? "allow" : decision,
       ...(message === undefined ? {} : { message }),
     };
     try {
@@ -168,16 +160,14 @@ export class ApprovalCoordinator {
 
     if (entry.settled) return entry.state; // reconciled by a concurrent watchdog expiry
 
-    if (decision === "allow_for_session") {
+    // Codex file-change requests may carry only paths. Never replay permission
+    // for an unidentified edit or a command whose actual text was unavailable.
+    const repeatable = request.backend !== "codex" ||
+      (request.toolName !== "fileChange" && Boolean(request.command?.trim()));
+    if (decision === "allow_for_session" && repeatable) {
       const fingerprints = this.#sessionAllows.get(request.agentId) ?? new Set<string>();
       fingerprints.add(approvalFingerprint(request));
       this.#sessionAllows.set(request.agentId, fingerprints);
-      const rule = sessionRuleForRequest(request);
-      if (rule !== undefined) {
-        const rules = this.#sessionRules.get(request.agentId) ?? new Set<string>();
-        rules.add(rule);
-        this.#sessionRules.set(request.agentId, rules);
-      }
     }
     if (entry.timer !== undefined) this.#clock.clearTimeout(entry.timer);
     entry.timer = undefined;
@@ -209,7 +199,6 @@ export class ApprovalCoordinator {
 
   clearSession(agentId: string): void {
     this.#sessionAllows.delete(agentId);
-    this.#sessionRules.delete(agentId);
   }
 
   #requirePending(requestId: string): PendingEntry & { state: Extract<ApprovalState, { status: "pending" }> } {

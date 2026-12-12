@@ -1,3 +1,5 @@
+import { initialPrompt } from "../../prompt-policy.js";
+import { backendEnvironment } from "../environment.js";
 import { randomUUID } from "node:crypto";
 import { spawn as nodeSpawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
 
@@ -128,7 +130,7 @@ export class AntigravityAdapter implements BackendAdapter {
     const turnId = randomUUID();
     const session = this.#launch(request, turnId);
     const agentId = await session.ready.promise;
-    await this.#sendUserTurn(session, request.prompt, turnId, request.timeoutMs);
+    await this.#sendUserTurn(session, initialPrompt(request), turnId, request.timeoutMs);
     return { agentId, turnId, backend: this.backend };
   }
 
@@ -262,7 +264,7 @@ export class AntigravityAdapter implements BackendAdapter {
       ...buildAntigravityArguments(request, expectedAgentId),
     ], {
       cwd: request.cwd,
-      env: { ...process.env, ...this.#options.env, ...request.env },
+      env: backendEnvironment("antigravity", this.#options.env, request.env),
       shell: false,
       windowsHide: true,
       // Own process group so stop and timeout can reap shells the CLI spawned.

@@ -5,6 +5,14 @@ subagents across seven backends: Claude Code, Codex, OpenCode, Google Antigravit
 Cursor Agent CLI, the GitHub Copilot CLI, and Mistral Vibe. All seven have been exercised live
 against their installed CLIs (Vibe's contract: [`docs/protocol/vibe.md`](docs/protocol/vibe.md)).
 
+## Runtime state
+
+`<state>` means `$XDG_STATE_HOME/subagent-mcp/projects/<key>` (default state home `~/.local/state`).
+The key is the first 32 hex digits of SHA-256 of the canonical project path.
+Run `subagent-mcp state-path` from the project to locate it. Finish active work before upgrading.
+Old checkout-local sessions and schedules are intentionally left untouched and never imported.
+Review and reschedule any outstanding jobs. Invalid private snapshots stop startup for inspection.
+
 ## Setup
 
 Follow [`SETUP.md`](SETUP.md), or point Claude Code at this repo and ask it to **"set up subagent-mcp"**.
@@ -78,7 +86,7 @@ Two separate routes, booked separately in usage:
   (`--max-tokens`, `--max-price`); the price cap uses Vibe's own price table, so treat it as
   approximate, not as a billing guarantee.
 - **Mistral API** (pay-as-you-go, through OpenCode): connect Mistral in OpenCode (`/connect`,
-  choose Mistral, or set `MISTRAL_API_KEY`), list what you can run with `opencode models mistral`,
+  choose Mistral, or set both `MISTRAL_API_KEY` and `SUBAGENT_MCP_PASS_OPENCODE=MISTRAL_API_KEY` in the host environment), list what you can run with `opencode models mistral`,
   and add the ids you want under `opencode` in `models.yaml` as `mistral/<model-id>`. Spawn them with
   an OpenCode agent config (`opencode-general`). `list_models` with `backend: opencode` shows each
   model's context, output limit, price, `provider` and, for Mistral, `billing_channel: api`. Usage
@@ -243,7 +251,7 @@ call and reads one compact summary instead of one report per agent.
   delivered (no session connected) is retried after the next tool call.
   Member approval requests still arrive individually with their original `request_id`;
   `resolve_approval` returns immediately for a member instead of blocking on its turn.
-- **Durability.** Each ensemble is saved in `.subagents/memory/ensembles/<id>.json` and reloaded by a
+- **Durability.** Each ensemble is saved in `<state>/ensembles/<id>.json` and reloaded by a
   restarted host. A member whose launch was in flight when the host stopped is adopted if the agent
   exists and otherwise marked failed; it is never relaunched. Starting an ensemble identical to one
   still running returns the running one unless `allow_duplicate` is set. An ensemble has at most 12
@@ -283,7 +291,7 @@ Each candidate gets an explainable score from:
 - **Load**: a small penalty per agent already active on the backend.
 
 Every member's outcome (backend, model, category, validity, duration, reported cost and tokens) is
-appended to `.subagents/memory/routing-history.jsonl`. The start response (and `dry_run`) lists each
+appended to `<state>/routing-history.jsonl`. The start response (and `dry_run`) lists each
 pick with its score and the reasons, and `get_ensemble` with `detail: "members"` shows the full
 selection report including rejected candidates. `test/routing.test.ts` includes a seeded simulation
 in which the router, learning from its own history, matches or beats a fixed configured model.
@@ -377,7 +385,7 @@ against the repository, tests, and the operator's actual request.
   tracked `.example` template (the project's, then the install's); an existing file is never
   overwritten. It validates the frontmatter name, records the SHA-256,
   source path, tools and portability in the agent result/listing, and writes an exact copy to
-  `.subagents/memory/antigravity-agents/<sha256>.md`. A definition that changes between turns
+  `<state>/antigravity-agents/<sha256>.md`. A definition that changes between turns
   refuses resume with `ANTIGRAVITY_AGENT_CHANGED` unless `allow_agent_definition_change: true`
   is passed. See [`docs/protocol/antigravity.md`](docs/protocol/antigravity.md) for the verified
   protocol and outstanding live-acceptance probes.
@@ -429,8 +437,8 @@ against the repository, tests, and the operator's actual request.
   safety heuristics and `permission.default` decide, and anything escalated waits for
   `resolve_approval`. Unlike the CLI transport, per-command rules work here. Every shell command
   is checked (Vibe's own command allowlist is emptied for the process), and a tool named by a deny
-  rule is made to ask too; reads otherwise run unasked. `allow_for_session` maps to Vibe's
-  session-only grant, never its "always allow", which Vibe saves to its config. The model is set
+  rule is made to ask too; reads otherwise run unasked. The bridge keeps exact session grants locally
+  and sends Vibe a one-time approval for each matching request. The model is set
   per process (`VIBE_ACTIVE_MODEL`), so `~/.vibe/config.toml` is never written. ACP agent ids start
   with `acp:` and keep their transport for life. `vibeMaxPriceUsd` and `effort` are refused.
   See [`docs/protocol/vibe-acp.md`](docs/protocol/vibe-acp.md).
@@ -498,7 +506,7 @@ against the repository, tests, and the operator's actual request.
   marks refused roster and live entries `blocked` with `blocked_by`; it skips live queries for disabled
   backends. `list_agent_configs` marks configs on a disabled backend or pinned to a blocked model.
 - **Usage.** `list_models` includes per-backend and per-model counters (spawns, resumes, turns,
-  failures, timeouts, tokens, cost), persisted under `.subagents/memory/`. Optional `allowances`
+  failures, timeouts, tokens, cost), persisted under `<state>/`. Optional `allowances`
   in `models.yaml` produce a `remaining` object (allowance minus observed usage).
 - **Per-agent token counts.** `list_agents` reports each agent's `cumulative_usage`: its finished
   turns plus the turn in progress. Claude, Codex and OpenCode 2.x report usage mid-turn (as
@@ -561,7 +569,7 @@ against the repository, tests, and the operator's actual request.
 When update checks are enabled, the host looks up the latest GitHub release of
 `BlueMonkey262/subagent-mcp` via the public API (a normal request; nothing else is sent). A result, including
 "no release yet", is cached for 24 hours; a failed request (offline, rate limit) retries on the next
-host start. The result is cached at `<project>/.subagents/memory/update.json`. The status line shows a dim
+host start. The result is cached at `<state>/update.json`. The status line shows a dim
 notice when a newer release is available. Nothing is updated automatically. Opt out with
 `SUBAGENT_MCP_UPDATE_CHECK=0` (or `false`); that also removes the cached notice. To update: `git fetch --tags`, `git checkout <tag>`, then
 `npm ci && npm run build`, and restart. Rebuilding in a live checkout can drop a running session's host
@@ -629,11 +637,11 @@ the outcome. See `src/channel.ts`.
   `claude --dangerously-load-development-channels server:subagent-mcp`. Without it Claude Code
   drops the events silently and polling still works. Team/Enterprise orgs also need channels
   enabled by an admin.
-- Session-scoped approval memory (`allow_for_session`) is bridge-side only; it is not yet
-  translated to Codex's native `acceptForSession` reply at the coordinator layer beyond a
-  straight decision-string mapping (no persistence across a resumed process). It does now
-  generalize by program+subcommand (`sessionRuleForRequest()` in `src/approval/policy.ts`), not
-  just an exact repeat of the same command.
+- Workspace writes follow the configured default unless explicitly allowed. Sensitive operations
+  seen by the bridge still require review even with broad grants. Session approvals apply only to
+  identical operations on one agent. Codex file changes and unidentified commands remain one-shot. The bridge sends one-time approval to the backend.
+  Review existing Claude configs for broad shell grants and use manual mode for approval mediation.
+  Native tools that never ask the bridge remain subject to backend policy.
 
 ### Completion without channels
 
@@ -653,7 +661,7 @@ wake-up through ordinary background commands. Run them from the project director
   settle, starting from now unless `--all` or `--since` is given; `--full` prints log entries
   unchanged. Approval requests are not in the log: use `wait` (or `list_agents`) for those.
 
-**Results log format.** `.subagents/memory/sessions.json.results.jsonl` is a supported interface.
+**Results log format.** `<state>/sessions.json.results.jsonl` is a supported interface.
 Each line is one JSON object for a turn that settled, appended before any completion ping:
 
 | Field | Meaning |
@@ -699,7 +707,7 @@ For example, to run a migration review overnight:
 Choose `notify` per job: `always` (default) pings when the agent completes, fails, or is
 interrupted; `on_failure` only pings for failures and interruptions; `never` suppresses all
 completion pings. A `needs_approval` ping is always sent, because the agent is blocked.
-Scheduled tasks and dependency queues are persisted in `.subagents/memory/sessions.json`, so
+Scheduled tasks and dependency queues are persisted in `<state>/sessions.json`, so
 they survive a host restart. The host writes a final snapshot on shutdown, and the replacement
 host restores the queue and re-arms each timer. `list_agents` shows their `start_at` and
 `notify`; `restart_host` reports `scheduled_tasks_preserved`. Queued completion pings persist
@@ -755,7 +763,13 @@ Spawn options:
   filesystem confinement. The branch and path are returned and retained for
   review and resume. `cleanup_worktree` removes only inactive, clean worktrees,
   retaining their branches; cleaned agents cannot resume. Optional config
-  `worktreeSetup: ["npm ci"]` runs configured commands in each new worktree.
+  `worktreeSetup: ["npm ci"]` requires operator trust. Review the commands and the checkout
+  (including install scripts), then add the reported SHA-256 digest to the comma-separated
+  `SUBAGENT_MCP_TRUSTED_SETUP` host environment and restart. Trust covers only that repository,
+  commit or snapshot, and exact ordered commands. Setup receives PATH, HOME, TMPDIR and LANG.
+  This protects the setup commands only. Git creates and checks out the worktree first.
+  The digest uses the common Git directory so linked worktrees share trust at the same revision.
+  Setup runs as your user outside backend sandboxing.
   No source-tree symlinks or automatic merges are created.
 - `permission` can narrow a Claude config's allow rules, add deny rules, and
   tighten the default to `escalate` or `deny`. Its mode must be `manual` when
@@ -788,3 +802,59 @@ Vibe uses model aliases whose own config sets thinking. Unsupported
 values remain errors. Usage and monetary cost are reported only when supplied by
 the backend; the bridge does not invent price estimates (Vibe's own estimate is
 labelled `costBasis: estimated`).
+
+### Child environments
+
+Backends inherit common system variables and backend-specific login settings.
+For additional variables set a comma-separated list in the host environment, for example
+`SUBAGENT_MCP_PASS_OPENCODE=MISTRAL_API_KEY,MY_ENDPOINT_KEY` for OpenCode providers
+and endpoint references. Restart after changes. The shared OpenCode server uses host settings.
+Treat explicit agent environment overrides as trusted configuration. Environment filtering
+does not restrict access to files under HOME.
+
+### Result size
+
+`get_agent_result` returns the current result or the requested `turn` at the top level,
+with one copy of the answer. Validated JSON takes precedence over text. Set `raw: true`
+for the text representation or `full_history: true` for complete paginated turns.
+The default `turns` array contains metadata. Clients using `selected_result` should
+read the top-level fields instead.
+
+Scheduled dependencies share a 12,000-character budget, configurable with
+`dependency_max_chars` (512–100,000). Use `dependency_fields` to select structured fields.
+References take priority over long bodies. When even references cannot fit, the prompt
+reports the prerequisite count and includes as many complete references as will fit.
+
+### Host access
+
+The host uses a per-user private socket directory, mode 0600 sockets and a rotating
+per-host secret. Clients authenticate each request. Observer credentials allow reads,
+delegate credentials additionally allow delegation, and approver credentials additionally
+allow approval decisions. The interactive parent and companion use owner access.
+The bar and wait clients use observer access. Processes with unrestricted access to the
+same OS account can read owner credentials. Use separate OS accounts for mutually
+untrusted workloads.
+
+### Context tools
+
+The initial instructions recommend CodeGraph in indexed checkouts only. The bridge checks
+each worktree separately and never indexes it. It suggests the CLI when executable and the
+MCP tool when available to the backend. RTK guidance is enabled when `rtk` is executable.
+Set `SUBAGENT_MCP_RTK=hook` for automatic command rewriting or `off` to omit that advice.
+This is guidance, not command rewriting by the bridge. Agent examples contain a shorter
+reporting contract. Existing custom agent files remain unchanged.
+Usage totals include `toolOutputBytes` for observed tool outputs, alongside backend token
+counters. Some backends omit tool contents or report only summaries.
+
+### Nested delegation
+
+The host assigns each child a short-lived credential and records its ancestry. A running
+agent can start immediate children in its own directory and read or wait on those children
+by ID. Scheduling, ensembles, approvals and host administration stay with the parent client.
+Nested spawns must use the parent's launch configuration, backend and model. Agents with
+a deny default, plan mode or per-spawn permission restrictions cannot delegate. The shared OpenCode server
+cannot attribute nested calls to a session, so its nested bridge is disabled.
+A root counts as level one. Depth is limited to three and each root can launch up to
+12 descendants in total, including completed work. Nested launches fail when capacity is full
+so a waiting parent cannot deadlock the pool. These controls require the backend to preserve
+the bridge environment and do not sandbox processes sharing your user account.

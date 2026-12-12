@@ -1,3 +1,4 @@
+import { backendEnvironment } from "../environment.js";
 import { randomUUID } from "node:crypto";
 import { spawn as nodeSpawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
 
@@ -201,7 +202,7 @@ export class VibeAcpAdapter implements BackendAdapter {
       cwd: request.cwd,
       // The model is per process: ACP's own model option would rewrite the user's global Vibe config.
       // Tool overrides last, so an agent's env cannot reopen what its deny rules need to see.
-      env: { ...process.env, ...this.#options.env, ...request.env, VIBE_ACTIVE_MODEL: request.model, ...vibeAcpToolEnv(request.permission.deny) },
+      env: { ...backendEnvironment("vibe", this.#options.env, request.env), VIBE_ACTIVE_MODEL: request.model, ...vibeAcpToolEnv(request.permission.deny) },
       shell: false,
       windowsHide: true,
       detached: true,

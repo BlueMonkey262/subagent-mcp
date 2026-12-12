@@ -15,7 +15,7 @@ Shows the active subagent-mcp agents in the status line under the prompt, one co
   single `in`, as do turns recorded before the split existed. Claude, Codex and OpenCode 2.x update
   mid-turn; Cursor and Antigravity update when a turn ends.
 - Colors: Codex purple, OpenCode cyan, Claude orange; approvals in blue.
-- If `<project>/.subagents/memory/update.json` reports an available release, one dim update row is printed after the agent rows.
+- If `<state>/update.json` reports an available release, one dim update row is printed after the agent rows.
 - Dormant when no subagent-mcp server answers three polls in a row; it then probes once a minute.
 - The poller reads `get_dashboard` (one call, and only a revision while nothing changed), falling back to
   `list_agents` on a server that predates it (and tries `get_dashboard` again every 5 minutes, since a `/mcp`

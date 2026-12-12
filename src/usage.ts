@@ -6,6 +6,7 @@ import { providerOf } from "./core/providers.js";
 import { BACKENDS, type Backend } from "./core/types.js";
 
 export interface UsageTotals {
+  toolOutputBytes?: number;
   spawns: number;
   resumes: number;
   turns: number;
@@ -114,6 +115,13 @@ export class UsageLedger {
     this.#schedule();
   }
 
+  recordToolOutput(backend: Backend, model: string, bytes: number): void {
+    for (const totals of [this.#usage[backend], this.#model(backend, model)]) {
+      totals.toolOutputBytes = (totals.toolOutputBytes ?? 0) + bytes;
+    }
+    this.#schedule();
+  }
+
   recordTurn(
     backend: Backend,
     model: string,
@@ -202,6 +210,7 @@ function extractUsage(usage: Readonly<Record<string, unknown>> | undefined):
 function readTotals(raw: Readonly<Record<string, unknown>>): UsageTotals {
   const zero = ZERO();
   return {
+    ...(typeof raw.toolOutputBytes === "number" ? { toolOutputBytes: nonNegative(raw.toolOutputBytes, 0) } : {}),
     spawns: nonNegative(raw["spawns"], zero.spawns),
     resumes: nonNegative(raw["resumes"], zero.resumes),
     turns: nonNegative(raw["turns"], zero.turns),

@@ -10,7 +10,7 @@ const cwd = process.cwd();
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const models = resolveModelsFile({ cwd });
 const local = resolve(cwd, '.subagents');
-const host = new HostSession({ cwd, agentsDirectory: process.env.SUBAGENT_MCP_AGENTS_DIR ?? (existsSync(local) ? local : resolve(root, '.subagents')), modelsFile: models.path, modelsFileChecked: models.checked, scriptPath: resolve(root, 'dist/src/server.js') });
+const host = new HostSession({ cwd, observeOnly: true, agentsDirectory: process.env.SUBAGENT_MCP_AGENTS_DIR ?? (existsSync(local) ? local : resolve(root, '.subagents')), modelsFile: models.path, modelsFileChecked: models.checked, scriptPath: resolve(root, 'dist/src/server.js') });
 const once = process.argv.includes('--once');
 await host.connect();
 let busy = false;

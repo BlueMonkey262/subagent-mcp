@@ -1,3 +1,4 @@
+import { hostCredential } from "../src/host.js";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
@@ -389,7 +390,7 @@ test("a timed-out ping write drops the stalled session and requeues the ping", {
   let late: HostClient | undefined;
   try {
     await healthy.call("attach_session");
-    raw.write(`${JSON.stringify({ id: 1, method: "attach_session" })}\n`);
+    raw.write(`${JSON.stringify({ id: 1, token: await hostCredential(paths.socketPath, "owner"), method: "attach_session" })}\n`);
     await waitUntil(() => endpoint.attached === 2);
     // Stop reading so a multi-megabyte ping cannot finish writing within the timeout.
     raw.pause();
@@ -1220,5 +1221,107 @@ test("shutdown writes the final snapshot before removing the socket, pid, and lo
     client?.close();
     await stopDaemon(cwd);
     await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("socket rejects unknown credentials and separates observer, delegate and approver", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "host-roles-"));
+  const supervisor = new Supervisor({ registry: registry(), adapters: new AdapterRegistry([new FakeAdapter("codex")]), cwd });
+  const { socketPath } = hostPaths(cwd);
+  const server = await serveHost({ socketPath, supervisor });
+  try {
+    const invalid = await HostClient.connect(socketPath, 1000, "owner", "invalid");
+    await assert.rejects(invalid.call("hello"), /authorization denied/);
+    invalid.close();
+    for (const role of ["observe", "approve", "delegate"] as const) {
+      const client = await HostClient.connect(socketPath, 1000, role);
+      await client.call("hello");
+      await assert.rejects(client.call("shutdown"), /authorization denied/);
+      if (role !== "delegate") await assert.rejects(client.call("spawn_agent"), /authorization denied/);
+      if (role !== "approve") await assert.rejects(client.call("resolve_approval"), /authorization denied/);
+      client.close();
+    }
+  } finally { await server.close(); }
+});
+
+test("shared host binds nesting and descendant limits to the authenticated parent", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "host-lineage-"));
+  const adapter = new FakeAdapter("codex");
+  const base = registry();
+  const { model: _pinned, ...general } = base.getAgent("general");
+  const agents = new ConfigRegistry([general, {
+    ...base.getAgent("general"), name: "privileged", permission: { ...permission, default: "allow" },
+  }, {
+    ...base.getAgent("general"), name: "restricted", permission: { ...permission, default: "deny" },
+  }], { ...base.roster, codex: [...base.roster.codex, { name: "alternate" }] });
+  const supervisor = new Supervisor({ registry: agents, adapters: new AdapterRegistry([adapter]), cwd });
+  const { socketPath } = hostPaths(cwd);
+  const server = await serveHost({ socketPath, supervisor });
+  const clients: HostClient[] = [];
+  const connect = async (index: number) => {
+    const token = adapter.spawnRequests[index]!.env.SUBAGENT_MCP_CHILD_TOKEN!;
+    assert.ok(token);
+    const client = await HostClient.connect(socketPath, 1000, "delegate", token);
+    clients.push(client);
+    return client;
+  };
+  try {
+    const request = { agent: "general", model: "fake-model", prompt: "work", description: "test", run_in_background: true };
+    const root = await supervisor.spawnAgent(request);
+    const parent = await connect(0);
+    await assert.rejects(parent.call("spawn_agent", { ...request, model: "alternate" }), /same eligible/);
+    await assert.rejects(parent.call("spawn_agent", { ...request, name: root.agent_id }), /already in use/);
+    await assert.rejects(parent.call("spawn_agent", { ...request, agent: "privileged" }), /same eligible/);
+    const child = await parent.call("spawn_agent", request) as { agent_id: string };
+    const nested = await connect(1);
+    const grandchild = await nested.call("spawn_agent", request) as { agent_id: string };
+    assert.deepEqual(adapter.spawnRequests.map(r => r.env.SUBAGENT_MCP_DEPTH), ["1", "2", "3"]);
+    await assert.rejects((await connect(2)).call("spawn_agent", request), /nesting depth/);
+    await assert.rejects(parent.call("get_agent_result", { agent: root.agent_id }), /authorization denied/);
+    await assert.rejects(parent.call("resolve_approval"), /authorization denied/);
+    await parent.call("get_agent_result", { agent: child.agent_id });
+    await supervisor.stopAgent(grandchild.agent_id);
+    await supervisor.stopAgent(child.agent_id);
+    for (let i = 0; i < 10; i++) {
+      const result = await parent.call("spawn_agent", request) as { agent_id: string };
+      await supervisor.stopAgent(result.agent_id);
+    }
+    await assert.rejects(parent.call("spawn_agent", request), /12 descendants/);
+    await supervisor.stopAgent(String(root.agent_id));
+    await assert.rejects(parent.call("spawn_agent", request), /authorization denied/);
+    await supervisor.spawnAgent({ ...request, agent: "restricted" });
+    const restricted = await connect(adapter.spawnRequests.length - 1);
+    await assert.rejects(restricted.call("spawn_agent", { ...request, agent: "restricted" }), /same eligible/);
+    assert.ok(!JSON.stringify(supervisor.exportSnapshot()).includes(adapter.spawnRequests[0]!.env.SUBAGENT_MCP_CHILD_TOKEN!));
+  } finally {
+    for (const client of clients) client.close();
+    await server.close();
+  }
+});
+
+test("nested clients with no parent credentials expose no unusable tools", async () => {
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
+  const client = new Client({ name: "nested-test", version: "0" });
+  try {
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [serverPath], env: { SUBAGENT_MCP_DEPTH: "3" } }));
+    assert.deepEqual((await client.listTools()).tools, []);
+  } finally { await client.close(); }
+});
+
+test("foreground children count once between publication and settlement", async () => {
+  const adapter = new FakeAdapter("codex");
+  const supervisor = new Supervisor({ registry: registry(), adapters: new AdapterRegistry([adapter]), cwd: "/tmp", maxConcurrent: 20 });
+  const request = { agent: "general", prompt: "work", description: "test" };
+  const root = await supervisor.spawnAgent({ ...request, run_in_background: true });
+  const parentId = String(root.agent_id);
+  const foreground = Promise.all(Array.from({ length: 6 }, () => supervisor.spawnAgent({ ...request, parentId })));
+  await waitUntil(() => supervisor.listAgents().length === 7);
+  try {
+    for (let i = 0; i < 6; i++) await supervisor.spawnAgent({ ...request, parentId, run_in_background: true });
+    await assert.rejects(supervisor.spawnAgent({ ...request, parentId }), /12 descendants/);
+  } finally {
+    await supervisor.stopAgents(supervisor.listAgents().map(a => String(a.agent_id)));
+    await foreground;
   }
 });

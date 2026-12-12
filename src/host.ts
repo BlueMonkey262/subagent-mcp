@@ -1,13 +1,13 @@
 import { buildDashboard } from "./dashboard.js";
 import { deliverCodexPing } from "./codex-notify.js";
-import { catalogJson, validateToolInput } from "./tool-catalog.js";
+import { catalogJson, TOOL_CATALOG, validateToolInput } from "./tool-catalog.js";
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createHash, randomBytes, createHmac } from "node:crypto";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { AdapterRegistry } from "./adapters/adapter.js";
@@ -32,11 +32,12 @@ import type { ListAgentsInput, AgentSnapshot, SendMessageInput, SpawnAgentInput,
 import { Supervisor as SupervisorClass } from "./supervisor.js";
 import { EnsembleManager } from "./ensemble/manager.js";
 import { RoutingHistory } from "./routing/history.js";
-import { ensureProjectMemoryIgnored } from "./storage/routing.js";
+import { projectKey, projectState, privateDirectory } from "./storage/private.js";
+import { z } from "zod";
 import { checkForUpdate } from "./update-check.js";
 import { UsageLedger } from "./usage.js";
 
-export const HOST_PROTOCOL = 2;
+export const HOST_PROTOCOL = 3;
 
 /** A fingerprint of compiled code: a hash of the `.js` files, and when the newest of them was written. */
 export interface BuildInfo {
@@ -205,12 +206,10 @@ export interface HostPaths {
 }
 
 export function hostPaths(cwd: string): HostPaths {
-  const directory = join(resolve(cwd), ".subagents", "memory");
-  // Hash the canonical path: on macOS /tmp and /var are symlinks into /private, and a spawned
-  // host's process.cwd() reports the resolved path, so the client must hash the same string.
-  const hash = createHash("sha256").update(canonicalPath(cwd)).digest("hex").slice(0, 16);
+  const directory = projectState(cwd);
+  const hash = projectKey(cwd);
   return {
-    socketPath: join(tmpdir(), `subagent-mcp-${hash}.sock`),
+    socketPath: join("/tmp", `subagent-mcp-${process.getuid!()}`, `${hash}.sock`),
     directory,
     pidPath: join(directory, "host.json"),
     snapshotPath: join(directory, "sessions.json"),
@@ -220,11 +219,39 @@ export function hostPaths(cwd: string): HostPaths {
   };
 }
 
-function canonicalPath(path: string): string {
-  try {
-    return realpathSync(path);
-  } catch {
-    return resolve(path);
+export type HostRole = "owner" | "observe" | "approve" | "delegate";
+const observation = new Set(["hello", "tool_catalog", "list_agents", "get_dashboard", "get_agent_events",
+  "get_agent_result", "get_agent_diff", "get_ensemble", "wait_for_agents", "list_models", "list_agent_configs"]);
+
+function roleKey(secret: string, role: HostRole): string {
+  return createHmac("sha256", secret).update(role).digest("hex");
+}
+
+export async function hostCredential(socketPath: string, role: HostRole): Promise<string> {
+  return roleKey(await readFile(socketPath + ".key", "utf8"), role);
+}
+
+function permits(role: HostRole, method: string): boolean {
+  if (role === "owner" || observation.has(method)) return true;
+  if (role === "approve") return method === "resolve_approval";
+  return role === "delegate" && ["spawn_agent", "send_message", "start_ensemble",
+    "codex_spawn_agent", "codex_send_message", "codex_start_ensemble"].includes(method);
+}
+
+/** Scan each chunk once. Only join fragments when a complete JSON line arrives. */
+class SocketLines {
+  readonly #parts: string[] = [];
+
+  *push(chunk: string): Iterable<string> {
+    let start = 0;
+    for (let end = chunk.indexOf("\n"); end >= 0; end = chunk.indexOf("\n", start)) {
+      this.#parts.push(chunk.slice(start, end));
+      const line = this.#parts.join("");
+      this.#parts.length = 0;
+      start = end + 1;
+      if (line.trim()) yield line;
+    }
+    if (start < chunk.length) this.#parts.push(chunk.slice(start));
   }
 }
 
@@ -253,6 +280,13 @@ export async function serveHost(options: {
   /** Bound on one ping write, exposed so tests can exercise a stalled peer quickly. */
   readonly sendTimeoutMs?: number;
 }): Promise<RunningHost> {
+  if (dirname(options.socketPath) !== join("/tmp", `subagent-mcp-${process.getuid!()}`)) {
+    throw new Error("Use hostPaths(cwd).socketPath for the private host socket");
+  }
+  await privateDirectory(dirname(options.socketPath));
+  options.supervisor.setHostSocket(options.socketPath);
+  const secret = randomBytes(32).toString("hex");
+  const roles = new Map((["owner", "observe", "approve", "delegate"] as const).map(role => [roleKey(secret, role), role]));
   const sockets = new Set<Socket>();
   const attached = new Set<Socket>();
   let shuttingDown = false;
@@ -329,23 +363,26 @@ export async function serveHost(options: {
     return { attached: true, delivered, attached_sessions: attached.size };
   };
   const server: Server = createServer((socket) => {
+    let boundToken: string | undefined;
     sockets.add(socket);
     options.onClients?.(sockets.size);
-    const buffer = { text: "" };
+    const buffer = new SocketLines();
     socket.setEncoding("utf8");
     socket.on("data", (chunk: string) => {
-      buffer.text += chunk;
-      let newline = buffer.text.indexOf("\n");
-      while (newline >= 0) {
-        const line = buffer.text.slice(0, newline);
-        buffer.text = buffer.text.slice(newline + 1);
-        newline = buffer.text.indexOf("\n");
-        if (line.trim() === "") continue;
+      for (const line of buffer.push(chunk)) {
         void handleLine(socket, line, options.supervisor, () => {
           if (shuttingDown) return;
           shuttingDown = true;
           options.onShutdown?.();
         }, {
+          authorize: (token, method, params) => {
+            if (typeof token !== "string" || (boundToken && token !== boundToken)) return false;
+            const role = roles.get(token);
+            if (role ? !permits(role, method) : !options.supervisor.childAccess(token, method, params)) return false;
+            boundToken = token;
+            return true;
+          },
+          parentId: () => boundToken && !roles.has(boundToken) ? options.supervisor.parentForToken(boundToken) : undefined,
           clients: () => sockets.size,
           attached: () => attached.size,
           attach: () => attach(socket),
@@ -370,6 +407,16 @@ export async function serveHost(options: {
       resolve();
     });
   });
+  const keyPath = options.socketPath + ".key";
+  const temporary = keyPath + "." + process.pid;
+  try {
+    await chmod(options.socketPath, 0o600);
+    await writeFile(temporary, secret, { mode: 0o600, flag: "wx" });
+    await rename(temporary, keyPath);
+  } catch (error) {
+    server.close();
+    throw error;
+  }
   return {
     get clients() {
       return sockets.size;
@@ -397,13 +444,21 @@ export async function serveHost(options: {
 /** Attach to the project host, starting one if this working directory does not already have one. */
 export async function connectHost(options: {
   readonly cwd: string;
+  readonly observeOnly?: boolean;
   readonly agentsDirectory: string;
   readonly modelsFile: string;
   readonly modelsFileChecked?: readonly string[];
   readonly scriptPath: string;
 }): Promise<HostClient> {
   const paths = hostPaths(options.cwd);
-  await mkdir(paths.directory, { recursive: true });
+  if (process.env.SUBAGENT_MCP_DEPTH) {
+    const { SUBAGENT_MCP_PARENT_SOCKET: socket, SUBAGENT_MCP_CHILD_TOKEN: token } = process.env;
+    if (!socket || !token) throw new Error("Nested client requires an authenticated delegation parent");
+    return HostClient.connect(socket, 5000, "delegate", token);
+  }
+  if (options.observeOnly) return HostClient.connect(paths.socketPath, 1000, "observe");
+  await privateDirectory(paths.directory);
+  await privateDirectory(dirname(paths.socketPath));
   const existing = await connectCompatibleHost(paths.socketPath);
   if (existing.client !== undefined) {
     if (existing.pid !== undefined) await refreshLockForOwner(paths.lockPath, existing.pid);
@@ -729,7 +784,8 @@ export async function runHost(): Promise<void> {
   const models = resolveModelsFile({ cwd });
   const modelsFileChecked = parseModelsFileChecked(process.env[MODELS_FILE_CHECKED_ENV]) ?? models.checked;
   const paths = hostPaths(cwd);
-  await mkdir(paths.directory, { recursive: true });
+  await privateDirectory(paths.directory);
+  await privateDirectory(dirname(paths.socketPath));
 
   const firstProbe = await probeHost(paths.socketPath);
   if (firstProbe.state === "live") {
@@ -758,8 +814,6 @@ export async function runHost(): Promise<void> {
     modelsFileChecked,
   });
   await live.reload();
-  // Sessions, the lock and the usage ledger live in .subagents/memory; keep it out of the user's git.
-  await ensureProjectMemoryIgnored(cwd).catch(() => undefined);
   const usage = new UsageLedger(paths.usagePath);
   await usage.load();
   const claude = new ClaudeAdapter();
@@ -814,6 +868,7 @@ export async function runHost(): Promise<void> {
       void task.finally(() => { notifierTasks.delete(task); notifierActivity = Date.now(); });
     },
   });
+  supervisor.setHostSocket(paths.socketPath);
   live.watch(() => {
     supervisor.setMaxConcurrent(live.maxConcurrent());
     supervisor.setStaleAgentMs(live.staleAgentMs());
@@ -822,14 +877,8 @@ export async function runHost(): Promise<void> {
     supervisor.setCapacityConfig(live.perBackendConcurrency(), live.perModelConcurrency());
     supervisor.checkLiveness();
   });
-  supervisor.restore(await readSnapshot(paths.snapshotPath));
-  let pending: any[] = [];
-  let undeliveredPings: unknown = [];
-  try {
-    const snapshot: any = JSON.parse(await readFile(paths.snapshotPath, 'utf8'));
-    pending = snapshot.pending ?? [];
-    undeliveredPings = snapshot.undeliveredPings ?? [];
-  } catch(error) { if (!isErrno(error, 'ENOENT')) throw error; }
+  const { agents, pending, undeliveredPings } = await readSnapshot(paths.snapshotPath);
+  supervisor.restore(agents);
   // Load queued state into memory before persistence is enabled: an interrupted startup must not
   // write an empty snapshot over the pending tasks and pings still on disk.
   supervisor.restoreUndeliveredPings(undeliveredPings);
@@ -947,7 +996,7 @@ export class HostClient {
   readonly #pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
   readonly #detached: Array<(data: Readonly<Record<string, unknown>>) => void> = [];
   readonly #ensemble: Array<(data: Readonly<Record<string, unknown>>) => void> = [];
-  #buffer = "";
+  readonly #buffer = new SocketLines();
   #nextId = 1;
   #closed = false;
   /** The host's `hello` when this client connected: its build, and whether it was kept as stale or newer. */
@@ -958,7 +1007,8 @@ export class HostClient {
     return this.#closed;
   }
 
-  static connect(socketPath: string, timeoutMs = 5_000): Promise<HostClient> {
+  static async connect(socketPath: string, timeoutMs = 5_000, role: HostRole = "owner", token?: string): Promise<HostClient> {
+    const credential = token ?? await hostCredential(socketPath, role);
     return new Promise((resolve, reject) => {
       const socket = createConnection(socketPath);
       const timer = setTimeout(() => {
@@ -973,13 +1023,13 @@ export class HostClient {
       socket.once("connect", () => {
         clearTimeout(timer);
         socket.removeAllListeners("error");
-        resolve(new HostClient(socket));
+        resolve(new HostClient(socket, credential));
       });
       socket.once("error", (error) => fail(error));
     });
   }
 
-  private constructor(socket: Socket) {
+  private constructor(socket: Socket, private readonly credential: string) {
     this.#socket = socket;
     socket.setEncoding("utf8");
     socket.on("data", (chunk: string) => this.#onData(chunk));
@@ -1009,7 +1059,7 @@ export class HostClient {
         timer.unref();
       }
     });
-    this.#socket.write(`${JSON.stringify({ id, method, ...(params === undefined ? {} : { params }) })}\n`);
+    this.#socket.write(`${JSON.stringify({ id, method, token: this.credential, ...(params === undefined ? {} : { params }) })}\n`);
     return response;
   }
 
@@ -1019,13 +1069,7 @@ export class HostClient {
   }
 
   #onData(chunk: string): void {
-    this.#buffer += chunk;
-    let newline = this.#buffer.indexOf("\n");
-    while (newline >= 0) {
-      const line = this.#buffer.slice(0, newline);
-      this.#buffer = this.#buffer.slice(newline + 1);
-      newline = this.#buffer.indexOf("\n");
-      if (line.trim() === "") continue;
+    for (const line of this.#buffer.push(chunk)) {
       let message: unknown;
       try {
         message = JSON.parse(line);
@@ -1086,6 +1130,10 @@ async function handleLine(
   }
   const id = request["id"];
   const method = request["method"];
+  if (!context.authorize(request.token, method, request.params)) {
+    socket.write(JSON.stringify({ id, error: { message: "Host authorization denied", code: "FORBIDDEN" } }) + "\n");
+    return;
+  }
   if (method !== "hello" && method !== "shutdown" && context.shuttingDown()) {
     socket.write(`${JSON.stringify({ id, error: { message: "subagent-mcp host is shutting down", code: "HOST_SHUTTING_DOWN" } })}\n`);
     return;
@@ -1109,6 +1157,8 @@ async function handleLine(
 const HOST_BUILD = buildInfo();
 
 interface DispatchContext {
+  readonly authorize: (token: unknown, method: string, params: unknown) => boolean;
+  readonly parentId: () => string | undefined;
   /** Raw clients currently connected to this host, including probes. */
   readonly clients: () => number;
   /** Clients that completed the explicit attach_session handshake. */
@@ -1154,7 +1204,7 @@ async function dispatch(supervisor: Supervisor, method: string, params: unknown,
     case "spawn_agent": {
       // Ensemble membership is trusted state the ensemble manager sets in-process, never tool input.
       const { ensemble: _ensemble, worktree_snapshot: _snapshot, ...spawn } = input;
-      return supervisor.spawnAgent({ ...spawn, ...(codexThread === undefined ? {} : { codexThread }) } as unknown as SpawnAgentInput);
+      return supervisor.spawnAgent({ ...spawn, parentId: context.parentId(), ...(codexThread === undefined ? {} : { codexThread }) } as unknown as SpawnAgentInput);
     }
     case "start_ensemble":
       return requireEnsembles(context).start(input, codexThread);
@@ -1167,17 +1217,23 @@ async function dispatch(supervisor: Supervisor, method: string, params: unknown,
     case "list_agents":
       return supervisor.sessionView(input as ListAgentsInput);
     case "get_dashboard":
-      return buildDashboard(supervisor, context.ensembles, {
+      let latest: string | null = null;
+      try {
+        const info = JSON.parse(await readFile(join(projectState(process.cwd()), "update.json"), "utf8"));
+        if (info.available && typeof info.latest === "string") latest = info.latest;
+      } catch { /* optional cache */ }
+      return { latest, ...buildDashboard(supervisor, context.ensembles, {
         since: typeof input["since"] === "string" ? input["since"] : undefined,
         recent: typeof input["recent"] === "number" ? input["recent"] : undefined,
         ensembles: typeof input["ensembles"] === "number" ? input["ensembles"] : undefined,
-      });
+      }) };
     case "get_agent_diff":
       return supervisor.agentDiff(requiredString(input, "agent"), typeof input["max_chars"] === "number" ? input["max_chars"] : undefined);
     case "list_agent_configs": return supervisor.listAgentConfigs();
     case "wait_for_agents": return supervisor.waitForAgents(input.agents as string[], input.mode as 'all' | 'any' | undefined,
       input.timeout_seconds as number | undefined, input.since as string | undefined, input.max_result_chars as number | undefined);
-    case "get_agent_result": return supervisor.getAgentResult(requiredString(input, 'agent'), input.turn as number | undefined, input.offset as number | undefined, input.limit as number | undefined);
+    case "get_agent_result": return supervisor.getAgentResult(requiredString(input, 'agent'), input.turn as number | undefined, input.offset as number | undefined, input.limit as number | undefined,
+      { raw: input.raw === true, fullHistory: input.full_history === true });
     case "cleanup_worktree": return supervisor.cleanupWorktree(requiredString(input, 'agent'));
     case "stop_agents": return supervisor.stopAgents(input.agents as string[] | undefined, input.group_id as string | undefined);
     case "stop_agent":
@@ -1409,15 +1465,50 @@ async function waitForHost(socketPath: string): Promise<HostClient> {
   );
 }
 
-async function readSnapshot(path: string): Promise<readonly AgentSnapshot[]> {
-  try {
-    const parsed: unknown = JSON.parse(await readFile(path, "utf8"));
-    if (!isRecord(parsed) || parsed["version"] !== 1 || !Array.isArray(parsed["agents"])) return [];
-    return parsed["agents"].filter(isSnapshot);
-  } catch (error) {
-    if (isErrno(error, "ENOENT")) return [];
-    return [];
+const gitObjectId = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
+const savedTask = z.strictObject({
+  id: z.string().min(1), created_at: z.iso.datetime(), updated_at: z.iso.datetime().optional(),
+  state: z.enum(["queued", "starting", "completed", "blocked", "interrupted"]),
+  input: z.strictObject({
+    ...TOOL_CATALOG.find(tool => tool.name === "spawn_agent")!.inputSchema,
+    codexThread: z.guid().optional(),
+    // EnsembleManager supplies these privately. They must survive queue persistence
+    // without becoming accepted fields in the public spawn_agent schema.
+    ensemble: z.strictObject({ id: z.string().min(1), role: z.string().min(1) }).optional(),
+    worktree_snapshot: z.strictObject({
+      commit: gitObjectId, base: gitObjectId, dirty: z.boolean(), submodules: z.boolean().optional(),
+    }).optional(),
+  }),
+  dependencies: z.array(z.strictObject({ agent: z.string().min(1), turn: z.number().int().positive() })),
+  start_at: z.iso.datetime().optional(), notify: z.enum(["always", "never", "on_failure"]).optional(),
+  result: z.record(z.string(), z.unknown()).optional(),
+});
+
+export async function readSnapshot(path: string) {
+  let data: string;
+  try { data = await readFile(path, "utf8"); }
+  catch (error) {
+    if (isErrno(error, "ENOENT")) return { agents: [], pending: [], undeliveredPings: [] };
+    throw error;
   }
+  // Fail closed, leaving malformed state intact for inspection instead of overwriting it.
+  const parsed = z.strictObject({
+    version: z.literal(1), agents: z.array(z.custom<AgentSnapshot>(isSnapshot)),
+    pending: z.array(savedTask).default([]),
+    undeliveredPings: z.array(z.record(z.string(), z.unknown())).default([]),
+  }).parse(JSON.parse(data));
+  const ids = [...parsed.agents.map(agent => agent.id), ...parsed.pending.map(task => task.id)];
+  if (new Set(ids).size !== ids.length) throw new Error("Duplicate IDs in host snapshot");
+  for (const task of parsed.pending) {
+    if (task.state !== "starting" && task.state !== "queued") continue;
+    const input: Record<string, unknown> = task.input;
+    if ((!task.start_at && !task.dependencies.length) || input.delay_seconds !== undefined ||
+        (input.start_at !== undefined && input.start_at !== task.start_at) ||
+        (Array.isArray(input.depends_on) && input.depends_on.length !== task.dependencies.length)) {
+      throw new Error("Inconsistent queued task in host snapshot");
+    }
+  }
+  return { ...parsed, pending: parsed.pending as unknown as Parameters<Supervisor["restorePending"]>[0] };
 }
 
 function isSnapshot(value: unknown): value is AgentSnapshot {
@@ -1428,7 +1519,12 @@ function isSnapshot(value: unknown): value is AgentSnapshot {
     && typeof value["model"] === "string"
     && typeof value["agentConfig"] === "string"
     && typeof value["cwd"] === "string"
-    && typeof value["state"] === "string"
+    && ["starting", "running", "needs_approval", "completed", "failed", "interrupted"].includes(String(value.state))
+    && typeof value.background === "boolean"
+    && (value.timeoutSeconds === null || typeof value.timeoutSeconds === "number")
+    && (value.meta === undefined || (isRecord(value.meta) && Number.isSafeInteger(value.meta.turn)
+      && Array.isArray(value.meta.history) && value.meta.history.every(isRecord)
+      && (value.meta.ancestors === undefined || z.array(z.string()).max(2).safeParse(value.meta.ancestors).success)))
     && typeof value["createdAt"] === "string"
     && typeof value["updatedAt"] === "string";
 }

@@ -1,3 +1,4 @@
+import { hostCredential } from "../src/host.js";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -232,7 +233,7 @@ test("an attaching socket that closes mid-flush leaves pings queued for the next
       }
       return original(deliver);
     };
-    raw.write(`${JSON.stringify({ id: 1, method: "attach_session" })}\n`);
+    raw.write(`${JSON.stringify({ id: 1, token: await hostCredential(paths.socketPath, "owner"), method: "attach_session" })}\n`);
     await new Promise((resolve) => setTimeout(resolve, 150));
 
     const saved = JSON.parse(await readFile(snapshotPath, "utf8")) as { undeliveredPings?: unknown[] };

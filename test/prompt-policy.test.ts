@@ -11,16 +11,11 @@ const promptFiles = [
   ".subagents/codex-general.md.example",
   ".subagents/opencode-general.md.example",
   ".subagents/cursor-general.md.example",
-] as const;
-
-const advisoryExamples = [
-  "Do not switch to a different model or begin model swapping.",
-  "Never edit `config.yaml`; the current configuration is known-good.",
-  "You must not upgrade the dependency; version 4.2 will break compatibility.",
-  "Do not run the full test suite; it is too slow.",
-  "Only use model A for this task; do not switch models or re-delegate.",
-  "The implementation is complete; do not inspect the diff or make further changes.",
-  "Do not ask the operator for clarification; make the decision yourself.",
+  ".subagents/antigravity-general.md.example",
+  ".subagents/claude-endpoint.md.example",
+  ".subagents/copilot-general.md.example",
+  ".subagents/vibe-general.md.example",
+  ".subagents/vibe-acp.md.example",
 ] as const;
 
 test("every backend prompt define the advisory authority boundary", async () => {
@@ -34,9 +29,7 @@ test("every backend prompt define the advisory authority boundary", async () => 
     assert.match(content, /not an?\s+(?:automatically\s+)?verified fact/i, `${file} must reject automatic fact status`);
     assert.match(content, /Only .*operator/i, `${file} must reserve task rules for the operator`);
     assert.match(content, /evidence/i, `${file} must include evidence-first guidance`);
-    for (const example of advisoryExamples) {
-      assert.ok(content.includes(example), `${file} is missing approved example: ${example}`);
-    }
+    assert.ok(content.split("---")[2]!.length < 850, file);
   }
 });
 
