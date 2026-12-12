@@ -14,24 +14,10 @@ export interface PolicyEvaluation {
 }
 
 export interface PolicyContext {
-  readonly enforceDefault?: boolean;
   readonly sessionFingerprints?: ReadonlySet<string>;
-  /** Glob-shaped rules synthesized from prior `allow_for_session` grants; see sessionRuleForRequest(). */
-  readonly sessionRules?: ReadonlySet<string>;
 }
 
-/**
- * Denies always win. Explicit session/static grants are then honored. Dangerous requests
- * without an explicit grant park for the parent; child-provided `reason` is never inspected.
- *
- * Session grants are checked twice, deliberately on opposite sides of `dangerousReason()`: the
- * *exact* fingerprint match comes first (an operation identical byte-for-byte to one already
- * approved this session is trusted even if it looks dangerous, matching a static `permission.deny`
- * override). The *generalized* rule match — e.g. an `allow_for_session` on `git add file1.txt`
- * covering a later `git add file2.txt` — comes after, so a broadened session rule can never
- * bypass the sudo/recursive-delete/force-push/network/credential-path heuristics for a genuinely
- * different, dangerous-looking command that merely shares a prefix.
- */
+/** Only exact, previously approved operations may skip risk classification. */
 export function evaluateApprovalPolicy(
   request: ApprovalRequest,
   permission: PermissionConfig,
@@ -42,21 +28,19 @@ export function evaluateApprovalPolicy(
   if (deniedBy !== undefined) {
     return { decision: "deny", source: "static_deny", reason: `Matched deny rule ${deniedBy}`, fingerprint };
   }
-  if (context.sessionFingerprints?.has(fingerprint)) {
-    return { decision: "allow", source: "session", reason: "Matched a parent-approved session rule", fingerprint };
-  }
   const allowedBy = matchingRule(permission.allow, request);
-  if (allowedBy !== undefined) {
-    return { decision: "allow", source: "static_allow", reason: `Matched allow rule ${allowedBy}`, fingerprint };
+  if (permission.default === "deny" && allowedBy === undefined) {
+    return { decision: "deny", source: "default", reason: "Agent permission default is deny", fingerprint };
   }
-  if (permission.default === "deny") return { decision: "deny", source: "default", reason: "Agent permission default is deny", fingerprint };
+  if (context.sessionFingerprints?.has(fingerprint)) {
+    return { decision: "allow", source: "session", reason: "Exact operation approved for this session", fingerprint };
+  }
   const danger = dangerousReason(request);
   if (danger !== undefined) {
     return { decision: "escalate", source: "heuristic", reason: danger, fingerprint };
   }
-  const sessionRule = context.sessionRules && matchingRule([...context.sessionRules], request);
-  if (sessionRule !== undefined) {
-    return { decision: "allow", source: "session", reason: `Matched a generalized session rule ${sessionRule}`, fingerprint };
+  if (allowedBy !== undefined) {
+    return { decision: "allow", source: "static_allow", reason: `Matched allow rule ${allowedBy}`, fingerprint };
   }
   return {
     decision: permission.default,
@@ -66,28 +50,12 @@ export function evaluateApprovalPolicy(
   };
 }
 
-/**
- * Generalizes a command-bearing approval into a reusable session rule, the same shape as a
- * static `permission.allow` entry (e.g. `Bash(git add:*)`), so `allow_for_session` covers the
- * next command sharing the same program + subcommand rather than only a byte-identical repeat.
- * Returns undefined for path-only requests (file changes with no command): there is no natural
- * verb prefix to generalize, so those stay on the exact-fingerprint path only.
- */
-export function sessionRuleForRequest(request: ApprovalRequest): string | undefined {
-  const command = normalizeCommand(request.command ?? stringField(request.input, "command"));
-  if (command === undefined || command === "") return undefined;
-  const tokens = command.split(" ").filter((token) => token !== "");
-  const prefix = tokens.slice(0, Math.min(2, tokens.length)).join(" ");
-  if (prefix === "") return undefined;
-  return `${request.toolName}(${prefix}:*)`;
-}
-
 export function approvalFingerprint(request: ApprovalRequest): string {
   const operation = {
     backend: request.backend,
     toolName: request.toolName,
     cwd: resolve(request.cwd),
-    command: normalizeCommand(request.command ?? stringField(request.input, "command")),
+    command: request.command, input: request.input, diff: request.diffSummary,
     paths: requestPaths(request).map((path) => resolve(request.cwd, path)).sort(),
     networkTargets: collectNetworkTargets(request.input).sort(),
   };
@@ -270,10 +238,6 @@ function collectNetworkTargets(input: Readonly<Record<string, unknown>>): string
 function shellMayWrite(command: string): boolean {
   return /(?:^|[;&|]\s*|\s)(?:rm|mv|cp|touch|mkdir|install|tee|chmod|chown|truncate|dd)(?:\s|$)/i.test(command)
     || /(?:^|[^>])>>?\s*\/?[^\s]+/.test(command);
-}
-
-function normalizeCommand(command: string | undefined): string | undefined {
-  return command?.trim().replace(/\s+/g, " ");
 }
 
 function stringField(record: Readonly<Record<string, unknown>>, key: string): string | undefined {

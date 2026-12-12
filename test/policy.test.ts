@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { approvalFingerprint, evaluateApprovalPolicy, ruleMatches, sessionRuleForRequest } from "../src/approval/policy.js";
+import { approvalFingerprint, evaluateApprovalPolicy, ruleMatches } from "../src/approval/policy.js";
 import type { ApprovalRequest } from "../src/approval/types.js";
 import type { PermissionConfig } from "../src/config/schema.js";
 
@@ -83,40 +83,9 @@ test("session memory uses stable operation fingerprints and untrusted reasons do
   assert.equal(decision.source, "session");
 });
 
-test("a generalized session rule allows a different command sharing the same program+subcommand (issue #2)", () => {
-  const approvedBefore = request({ command: "git add file1.txt", input: {} });
-  const rule = sessionRuleForRequest(approvedBefore);
-  assert.equal(rule, "Bash(git add:*)");
-
-  // The exact-fingerprint path alone (today's behavior) would reject this: different literal
-  // command text, same session. The generalized rule should allow it instead.
-  const laterDifferentFile = request({ command: "git add file2.txt", input: {} });
-  assert.notEqual(approvalFingerprint(approvedBefore), approvalFingerprint(laterDifferentFile));
-  const decision = evaluateApprovalPolicy(laterDifferentFile, escalation, {
-    sessionRules: new Set([rule as string]),
-  });
-  assert.equal(decision.decision, "allow");
-  assert.equal(decision.source, "session");
-});
-
-test("a generalized session rule never overrides the dangerous-command heuristics", () => {
-  // A prior escalation was explicitly approved for-session on one recursive delete...
-  const approvedBefore = request({ command: "rm -rf build/tmp", input: {} });
-  const rule = sessionRuleForRequest(approvedBefore);
-  assert.equal(rule, "Bash(rm -rf:*)");
-
-  // ...and a later, unrelated recursive delete happens to share that same glob prefix. Without
-  // the dangerousReason()-before-session-rule ordering, this would silently auto-allow.
-  const laterRecursiveForce = request({ command: "rm -rf /", input: {} });
-  assert.equal(ruleMatches(rule as string, laterRecursiveForce), true, "the rule does match — this is the case the ordering must guard");
-  const decision = evaluateApprovalPolicy(laterRecursiveForce, escalation, {
-    sessionRules: new Set([rule as string]),
-  });
-  assert.equal(decision.decision, "escalate");
-  assert.equal(decision.source, "heuristic");
-});
-
-test("sessionRuleForRequest returns undefined for path-only approvals with no command", () => {
-  const fileChange = request({ toolName: "Write", command: undefined, input: { file_path: "src/a.ts" } });
-  assert.equal(sessionRuleForRequest(fileChange), undefined);
+test("broad grants still park sensitive operations and fingerprints bind write contents", () => {
+  const read = request({ toolName: "Read", command: undefined, input: { file_path: ".env" } });
+  assert.equal(evaluateApprovalPolicy(read, { ...escalation, allow: ["Read"] }).decision, "escalate");
+  const write = (content: string) => request({ toolName: "Write", command: undefined, input: { file_path: "a", content } });
+  assert.notEqual(approvalFingerprint(write("one")), approvalFingerprint(write("two")));
 });

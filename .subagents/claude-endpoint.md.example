@@ -8,7 +8,8 @@ env:
   ANTHROPIC_BASE_URL: "http://127.0.0.1:4131"
   ANTHROPIC_AUTH_TOKEN: "local"
 permission:
-  allow: ["Read", "Grep", "Glob", "Bash(git *:*)"]
+  mode: manual
+  allow: ["Read", "Grep", "Glob"]
   deny: ["Bash(sudo:*)", "Write(.git/**)", "Write(.claude/**)"]
   default: escalate
 ---

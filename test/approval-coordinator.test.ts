@@ -64,10 +64,10 @@ test("allow_for_session resolves once and auto-allows the same later operation",
   const rerouted = await coordinator.route(second, { allow: [], deny: [], default: "escalate" });
   assert.equal(rerouted.status, "resolved");
   assert.equal(rerouted.evaluation.source, "session");
-  assert.deepEqual(adapter.approvals.map((entry) => entry.resolution.decision), ["allow_for_session", "allow"]);
+  assert.deepEqual(adapter.approvals.map((entry) => entry.resolution.decision), ["allow", "allow"]);
 });
 
-test("allow_for_session also auto-allows a different command sharing the same program+subcommand (issue #2)", async () => {
+test("allow_for_session does not auto-allow a different command sharing the same program+subcommand (issue #2)", async () => {
   const { adapter, request } = await setup(); // request.command === "npm test"
   const coordinator = new ApprovalCoordinator({ adapterFor: () => adapter, watchdogMs: 100 });
   const routed = await coordinator.route(request, { allow: [], deny: [], default: "escalate" });
@@ -83,9 +83,9 @@ test("allow_for_session also auto-allows a different command sharing the same pr
   };
   adapter.emit(request.agentId, "approval.requested", differentCommand);
   const rerouted = await coordinator.route(differentCommand, { allow: [], deny: [], default: "escalate" });
-  assert.equal(rerouted.status, "resolved");
-  assert.equal(rerouted.evaluation.source, "session");
-  assert.deepEqual(adapter.approvals.map((entry) => entry.resolution.decision), ["allow_for_session", "allow"]);
+  assert.equal(rerouted.status, "pending");
+  coordinator.cancel(differentCommand.requestId);
+  assert.deepEqual(adapter.approvals.map(entry => entry.resolution.decision), ["allow"]);
 });
 
 test("only one resolver can transition a pending request", async () => {

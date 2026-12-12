@@ -861,7 +861,7 @@ export function buildClaudeArguments(
   args.push("--permission-mode", mode);
   if (options.settings !== undefined) args.push("--settings", JSON.stringify(options.settings));
   validatePermission(request.permission);
-  if (request.permission.allow.length) args.push("--allowedTools", ...request.permission.allow);
+  // Keep grants in the bridge so sensitive targets can still be escalated.
   if (request.permission.deny.length) args.push("--disallowedTools", ...request.permission.deny);
   return args;
 }

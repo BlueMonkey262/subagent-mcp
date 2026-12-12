@@ -1595,7 +1595,7 @@ export class Supervisor {
           if (!previousActivity || Date.parse(record.updatedAt) - Date.parse(previousActivity) >= 5000 || event.type === 'tool.start' || event.type === 'tool.end') { record.meta.checkpointAt = record.updatedAt; void this.#writeSnapshot().catch(() => {}); }
           if (event.type === "approval.requested") {
             const current = this.#registry.resolveAgent({ agent: record.agentConfig, model: record.model, backend: record.backend });
-            const routed = await this.#approvals.route(event.data, intersectPermission(current.permission, record.meta.permission), record.meta.permission !== undefined);
+            const routed = await this.#approvals.route(event.data, intersectPermission(current.permission, record.meta.permission));
             if (routed.status === "pending") {
               record.state = "needs_approval";
               record.pendingApprovalId = event.data.requestId;

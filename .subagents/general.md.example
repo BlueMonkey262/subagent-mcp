@@ -5,7 +5,8 @@ description: General-purpose subagent for implementation, research, and explorat
 maxTurns: 40
 timeout: 1200
 permission:
-  allow: ["Read", "Grep", "Glob", "Bash(git *:*)", "Bash(npm test)", "Bash(npm run *:*)"]
+  mode: manual
+  allow: ["Read", "Grep", "Glob"]
   deny: ["Bash(sudo:*)", "Write(.git/**)", "Write(.claude/**)"]
   default: escalate
 ---

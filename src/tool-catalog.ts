@@ -221,7 +221,7 @@ export const TOOL_CATALOG: readonly ToolDefinition[] = [
       "returns the agent's next state (completed, another needs_approval, or running).",
     inputSchema: {
       request_id: z.string(),
-      decision: z.enum(["allow", "allow_for_session", "deny"]),
+      decision: z.enum(["allow", "allow_for_session", "deny"]).describe("Session grants cover only identical operations on this agent."),
       message: z.string().optional().describe("Shown to the child when denying"),
     },
     format: "pretty",

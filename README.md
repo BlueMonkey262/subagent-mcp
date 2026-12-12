@@ -637,11 +637,11 @@ the outcome. See `src/channel.ts`.
   `claude --dangerously-load-development-channels server:subagent-mcp`. Without it Claude Code
   drops the events silently and polling still works. Team/Enterprise orgs also need channels
   enabled by an admin.
-- Session-scoped approval memory (`allow_for_session`) is bridge-side only; it is not yet
-  translated to Codex's native `acceptForSession` reply at the coordinator layer beyond a
-  straight decision-string mapping (no persistence across a resumed process). It does now
-  generalize by program+subcommand (`sessionRuleForRequest()` in `src/approval/policy.ts`), not
-  just an exact repeat of the same command.
+- Workspace writes follow the configured default unless explicitly allowed. Sensitive operations
+  seen by the bridge still require review even with broad grants. Session approvals apply only to
+  identical requests on one agent. The bridge sends one-time approval to the backend.
+  Review existing Claude configs for broad shell grants and use manual mode for approval mediation.
+  Native tools that never ask the bridge remain subject to backend policy.
 
 ### Completion without channels
 
