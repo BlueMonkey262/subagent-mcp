@@ -41,9 +41,11 @@ test("hard-risk heuristics escalate sudo, destructive commands, network, and sen
   }
 });
 
-test("writes inside cwd are cheaply allowed, but deny rules remain authoritative", () => {
+test("workspace writes respect defaults and explicit grants", () => {
   const write = request({ toolName: "Write", command: undefined, input: { file_path: "src/new.ts" } });
-  assert.equal(evaluateApprovalPolicy(write, escalation).decision, "allow");
+  assert.equal(evaluateApprovalPolicy(write, escalation).decision, "escalate");
+  assert.equal(evaluateApprovalPolicy(write, { ...escalation, default: "deny" }).decision, "deny");
+  assert.equal(evaluateApprovalPolicy(write, { ...escalation, allow: ["Write(src/**)"] }).decision, "allow");
   assert.equal(
     evaluateApprovalPolicy(write, { allow: [], deny: ["Write(src/**)"], default: "escalate" }).decision,
     "deny",

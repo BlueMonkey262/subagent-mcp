@@ -49,6 +49,7 @@ export function evaluateApprovalPolicy(
   if (allowedBy !== undefined) {
     return { decision: "allow", source: "static_allow", reason: `Matched allow rule ${allowedBy}`, fingerprint };
   }
+  if (permission.default === "deny") return { decision: "deny", source: "default", reason: "Agent permission default is deny", fingerprint };
   const danger = dangerousReason(request);
   if (danger !== undefined) {
     return { decision: "escalate", source: "heuristic", reason: danger, fingerprint };
@@ -56,9 +57,6 @@ export function evaluateApprovalPolicy(
   const sessionRule = context.sessionRules && matchingRule([...context.sessionRules], request);
   if (sessionRule !== undefined) {
     return { decision: "allow", source: "session", reason: `Matched a generalized session rule ${sessionRule}`, fingerprint };
-  }
-  if (!context.enforceDefault && isCheapWriteInsideCwd(request)) {
-    return { decision: "allow", source: "heuristic", reason: "Write targets stay inside the agent cwd", fingerprint };
   }
   return {
     decision: permission.default,
@@ -179,12 +177,6 @@ function globMatches(pattern: string, value: string, pathLike: boolean): boolean
     }
   }
   return new RegExp(`^${source}$`).test(value);
-}
-
-function isCheapWriteInsideCwd(request: ApprovalRequest): boolean {
-  if (!isWriteLike(request.toolName)) return false;
-  const paths = requestPaths(request);
-  return paths.length > 0 && paths.every((path) => isWithin(request.cwd, path));
 }
 
 function isWriteLike(toolName: string): boolean {
