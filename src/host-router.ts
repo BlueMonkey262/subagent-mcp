@@ -39,6 +39,7 @@ interface Client {
   socket: Socket;
   token?: string;
   attached: boolean;
+  acknowledgments?: Map<string, (ok: boolean) => void>;
 }
 
 const AGENT_METHODS = new Set(["send_message", "codex_send_message", "get_agent_result", "get_agent_diff",
@@ -189,7 +190,11 @@ class HostRouter {
         for (const line of lines.push(chunk)) void this.#request(client, line, roles);
       });
       socket.on("error", () => socket.destroy());
-      socket.on("close", () => { this.#clients.delete(client); this.#lastClientAt = Date.now(); });
+      socket.on("close", () => {
+        this.#clients.delete(client);
+        this.#lastClientAt = Date.now();
+        for (const finish of client.acknowledgments?.values() ?? []) finish(false);
+      });
     });
     this.#server = server;
     await new Promise<void>((resolve, reject) => {
@@ -239,7 +244,14 @@ class HostRouter {
         // let them bypass the coordinator and start a standalone writer on the base snapshot.
         if (typeof input.force !== "boolean") throw new Error("Restarting the router requires an updated front end and restart_host");
         return this.#requestRestart(input.force);
+      case "notification_ack": {
+        const finish = typeof input.delivery_id === "string" && client.acknowledgments?.get(input.delivery_id);
+        if (!finish) return false;
+        finish(input.ok === true);
+        return true;
+      }
       case "attach_session": {
+        if (input.acknowledge === true) client.acknowledgments ??= new Map();
         client.attached = true;
         const delivered = await this.#flushNotifications();
         return { attached: !client.socket.destroyed, delivered, attached_sessions: this.#attached() };
@@ -303,10 +315,28 @@ class HostRouter {
 
   #attached(): number { return [...this.#clients].filter(client => client.attached && !client.socket.destroyed).length; }
 
+  async #deliver(client: Client, message: Row): Promise<boolean> {
+    const pending = client.acknowledgments;
+    // Existing proxies cannot acknowledge. Preserve their legacy delivery behavior.
+    if (!pending) return sendSocketMessage(client.socket, message);
+    const delivery_id = randomUUID();
+    return new Promise<boolean>(resolve => {
+      const finish = (ok: boolean) => {
+        clearTimeout(timer);
+        pending.delete(delivery_id);
+        resolve(ok);
+      };
+      const timer = setTimeout(() => finish(false), 3_000);
+      pending.set(delivery_id, finish);
+      void sendSocketMessage(client.socket, { ...message, delivery_id })
+        .then(sent => { if (!sent) finish(false); }, () => finish(false));
+    });
+  }
+
   async #broadcastNotification(message: Row): Promise<number> {
     if (!["detached", "ensemble"].includes(String(message.event)) || !record(message.data)) return 0;
     const delivered = await Promise.all([...this.#clients].filter(client => client.attached)
-      .map(client => sendSocketMessage(client.socket, message)));
+      .map(client => this.#deliver(client, message)));
     // A backpressured consumer is dropped by sendSocketMessage. Requeue if any attached consumer
     // was missed so its next attach can retry (consequently peers may see a duplicate).
     return delivered.every(Boolean) ? delivered.length : 0;

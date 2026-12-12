@@ -747,7 +747,7 @@ export class HostSession {
     for (let attempt = 0; attempt <= ATTACH_RETRY_DELAYS_MS.length; attempt += 1) {
       if (this.#client !== client) throw new Error("subagent-mcp host connection changed before attach");
       try {
-        const result = await client.call("attach_session", undefined, 5_000);
+        const result = await client.call("attach_session", { acknowledge: this.#detached.length > 0 && this.#ensemble.length > 0 }, 5_000);
         if (this.#client !== client) throw new Error("subagent-mcp host connection changed before attach");
         this.#attached = true;
         this.#attachFailureLogged = false;
@@ -923,6 +923,8 @@ async function runHostRuntime(paths: HostPaths, worker?: WorkerHostOptions): Pro
   const notifierTasks = new Set<Promise<unknown>>();
   /** Last time a completion notifier was added or settled; shutdown's drain waits for it to go quiet. */
   let notifierActivity = Date.now();
+  const deliverClaudePing = async (data: Readonly<Record<string, unknown>>) =>
+    !!worker && typeof data.codex_thread !== "string" && await worker.notify({ event: "detached", data }) > 0;
   const supervisor = new SupervisorClass({
     registry: live,
     ...(worker ? { shared: worker.shared } : {}),
@@ -948,7 +950,17 @@ async function runHostRuntime(paths: HostPaths, worker?: WorkerHostOptions): Pro
           }
           return;
         }
-        const notify = worker?.notify ?? endpoint?.notify;
+        if (worker) {
+          // Commit before sending. The serialized flush also coordinates reconnects and retries.
+          try {
+            await supervisor.enqueueUndeliveredPing(result);
+            await supervisor.flushUndeliveredPings(deliverClaudePing);
+          } catch (error) {
+            process.stderr.write(`subagent-mcp: could not queue Claude notification: ${String(error)}\n`);
+          }
+          return;
+        }
+        const notify = endpoint?.notify;
         const delivered = notify === undefined ? 0 : await notify({ event: "detached", data: result }).catch(() => 0);
         if (delivered === 0) {
           await supervisor.enqueueUndeliveredPing(result).catch(() => undefined);
@@ -1125,8 +1137,7 @@ async function runHostRuntime(paths: HostPaths, worker?: WorkerHostOptions): Pro
     resumeSchedules: () => supervisor.resumeSchedules(),
     async flushNotifications() {
       if (!worker) return 0;
-      const delivered = await supervisor.flushUndeliveredPings(result => typeof result.codex_thread === "string" ? false
-        : worker.notify({ event: "detached", data: result }).then(count => count > 0));
+      const delivered = await supervisor.flushUndeliveredPings(deliverClaudePing);
       await manager.deliverPending();
       return delivered;
     },
@@ -1256,12 +1267,16 @@ export class HostClient {
         for (const listener of this.#hostChanged) listener();
         continue;
       }
-      if (message["event"] === "detached" && isRecord(message["data"])) {
-        for (const listener of this.#detached) listener(message["data"]);
-        continue;
-      }
-      if (message["event"] === "ensemble" && isRecord(message["data"])) {
-        for (const listener of this.#ensemble) listener(message["data"]);
+      if ((message.event === "detached" || message.event === "ensemble") && isRecord(message.data)) {
+        const listeners = message.event === "detached" ? this.#detached : this.#ensemble;
+        const { data, delivery_id } = message;
+        // Never acknowledge merely receiving a socket frame. Await every registered handler,
+        // including the asynchronous MCP channel send, and reply on this same connection.
+        void Promise.allSettled(listeners.map(async listener => listener(data))).then(async outcomes => {
+          if (typeof delivery_id !== "string" || this.#closed) return;
+          const ok = outcomes.length > 0 && outcomes.every(outcome => outcome.status === "fulfilled");
+          await this.call("notification_ack", { delivery_id, ok }, 2_000);
+        }).catch(() => undefined);
         continue;
       }
       if (typeof message["id"] !== "number") continue;

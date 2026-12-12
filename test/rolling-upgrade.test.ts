@@ -376,3 +376,38 @@ test("protocol 2 is left alone and ambiguous legacy launches are not replayed", 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("a failed Claude channel send survives disconnection and a successful retry clears the queue", { timeout: 45_000 }, async () => {
+  const root = await mkdtemp(join(tmpdir(), "rolling-notify-"));
+  const project = await makeProject(root);
+  const first = new HostSession(project);
+  const second = new HostSession(project);
+  let pid: number | undefined;
+  try {
+    let failed = false;
+    first.onDetached(async () => { failed = true; throw new Error("transport closed"); });
+    first.onEnsemble(() => {});
+    await first.connect();
+    pid = (await first.call("host_status") as Status).router_pid;
+    await first.attachSession();
+    const receipt = await first.call("spawn_agent", {
+      agent: "general", prompt: "test", description: "delivery", run_in_background: true,
+    }) as AgentResult;
+    await eventually(async () => failed ? true : undefined);
+    first.close();
+    const pending = async () => JSON.parse(await readFile(hostPaths(project.cwd).snapshotPath, "utf8")).undeliveredPings ?? [];
+    assert.equal((await pending())[0]?.agent_id, receipt.agent_id);
+    const delivered: unknown[] = [];
+    second.onDetached(event => delivered.push(event.agent_id));
+    second.onEnsemble(() => {});
+    await second.connect();
+    await second.attachSession();
+    await eventually(async () => (await pending()).length === 0 ? true : undefined);
+    assert.deepEqual(delivered, [receipt.agent_id]);
+  } finally {
+    first.close();
+    second.close();
+    await stopRouter(pid);
+    await rm(root, { recursive: true, force: true });
+  }
+});

@@ -101,24 +101,23 @@ export function formatEnsembleEvent(event: Readonly<Record<string, unknown>>): C
   return { content: lines.join("\n"), meta };
 }
 
-/** Returns a push function that emits to Claude Code only, and never throws into the supervisor. */
-export function createChannelNotifier(server: Server): (result: Readonly<Record<string, unknown>>) => void {
-  return (result) => {
+/** Resolve after the MCP transport accepts the event. The proxy acknowledges it to the router. */
+export function createChannelNotifier(server: Server): (result: Readonly<Record<string, unknown>>) => Promise<void> {
+  return async (result) => {
     if (!isClaudeCodeClient(server.getClientVersion()?.name)) return;
     const { content, meta } = formatChannelEvent(result);
     // The SDK's notification type is closed over standard MCP methods; a channel event is a Claude Code extension.
     const notify = server.notification.bind(server) as (n: { method: string; params: unknown }) => Promise<void>;
-    // Claude Code drops these silently if the server wasn't loaded as a channel, so failures are not actionable.
-    void notify({ method: CHANNEL_METHOD, params: { content, meta } }).catch(() => undefined);
+    await notify({ method: CHANNEL_METHOD, params: { content, meta } });
   };
 }
 
 /** Like createChannelNotifier, for ensemble events. */
-export function createEnsembleChannelNotifier(server: Server): (event: Readonly<Record<string, unknown>>) => void {
-  return (event) => {
+export function createEnsembleChannelNotifier(server: Server): (event: Readonly<Record<string, unknown>>) => Promise<void> {
+  return async (event) => {
     if (!isClaudeCodeClient(server.getClientVersion()?.name)) return;
     const { content, meta } = formatEnsembleEvent(event);
     const notify = server.notification.bind(server) as (n: { method: string; params: unknown }) => Promise<void>;
-    void notify({ method: CHANNEL_METHOD, params: { content, meta } }).catch(() => undefined);
+    await notify({ method: CHANNEL_METHOD, params: { content, meta } });
   };
 }
