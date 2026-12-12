@@ -1578,3 +1578,22 @@ test("a non-fatal error the turn recovers from is dropped on success; one that p
   assert.equal(await run({ code: "ANTIGRAVITY_PERMISSION_DENIED", persists: true }, "completed"), "ANTIGRAVITY_PERMISSION_DENIED");
   assert.equal(await run({ code: "OPENCODE_PROVIDER_ERROR" }, "failed"), "OPENCODE_PROVIDER_ERROR");
 });
+
+test("a cold resume cannot delegate past a stricter saved permission ceiling", async () => {
+  const adapter = new FakeAdapter("codex");
+  const registry = testRegistry([codexAgentConfig()]);
+  const original = new Supervisor({ registry, adapters: new AdapterRegistry([adapter]), cwd: "/work" });
+  const request = { agent: "general", prompt: "work", description: "fixture", run_in_background: true };
+  const id = String((await original.spawnAgent(request)).agent_id);
+  const snapshot = original.exportSnapshot()[0]!;
+  const restored = new FakeAdapter("codex");
+  restored.seed(id);
+  const supervisor = new Supervisor({ registry, adapters: new AdapterRegistry([restored]), cwd: "/work" });
+  supervisor.restore([{ ...snapshot, meta: { ...snapshot.meta!, permissionCeiling: { ...permission, deny: ["Bash"] } } }]);
+  await supervisor.sendMessage({ agent: id, prompt: "resume", run_in_background: true, allow_expensive_resume: true });
+  assert.deepEqual(restored.resumeRequests[0]?.permission.deny, ["Bash"]);
+  await assert.rejects(supervisor.spawnAgent({ ...request, parentId: id }), /same eligible/);
+  assert.equal(restored.spawnRequests.length, 0);
+  await supervisor.stopAgent(id);
+  await original.stopAgent(id);
+});

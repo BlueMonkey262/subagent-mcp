@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { contextTools, withContextTools } from "./context-tools.js";
 import { dependencyContext } from "./dependencies.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -1345,6 +1346,8 @@ export class Supervisor {
     const parent = input.parentId === undefined ? undefined : this.#agents.get(input.parentId);
     if (input.parentId !== undefined && parent?.state !== "running") throw new SupervisorError("Inactive delegation parent");
     if (parent && (parent.meta.permission || resolved.permission.default === "deny" || resolved.permission.mode === "plan" ||
+        // A cold resume resolves today's configuration but may retain a stricter saved policy.
+        !isDeepStrictEqual(this.#permissionFor(parent, resolved.permission), resolved.permission) ||
         parent.delegationScope !== delegationScope(resolved))) {
       throw new SupervisorError("Nested delegation requires the same eligible agent configuration, backend and model");
     }
