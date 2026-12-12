@@ -64,7 +64,10 @@ export function setupDigest(repository: string, commit: string, commands: readon
 
 export async function setupWorktree(tree: Worktree, commands: readonly string[]): Promise<void> {
   if (!commands.length) return;
-  const digest = setupDigest(tree.repository, tree.snapshot_commit ?? tree.base_commit, commands);
+  // Snapshot commit timestamps change on each capture. Bind approval to the base and file tree.
+  const revision = tree.snapshot_commit === undefined ? tree.base_commit
+    : tree.base_commit + ":" + (await exec("git", ["rev-parse", tree.snapshot_commit + "^{tree}"], { cwd: tree.repository })).stdout.trim();
+  const digest = setupDigest(tree.repository, revision, commands);
   if (!process.env.SUBAGENT_MCP_TRUSTED_SETUP?.split(",").includes(digest)) {
     throw new Error("Worktree setup requires operator review of the checkout and commands. " +
       "After review, add this digest to SUBAGENT_MCP_TRUSTED_SETUP in the host environment: " + digest);
