@@ -118,8 +118,10 @@ Two separate routes, booked separately in usage:
 ### Configuration
 
 Agents live in `.subagents/<name>.md` (frontmatter + system prompt) and the model roster in
-`.subagents/models.yaml`, in the project you run Claude Code from. If a project has no `.subagents/`,
-the server uses this repo's bundled agent templates. `.subagents/` belongs to each person and is
+`.subagents/models.yaml`, in the project you run Claude Code from. If the project has no agent definitions,
+the server reads this install's agent definitions, even if the project already has a roster
+or an old memory directory. A project with definitions uses only its own set. Invalid
+definitions fail closed. Set `SUBAGENT_MCP_AGENTS_DIR` to pin the directory explicitly. `.subagents/` belongs to each person and is
 gitignored here; the repo tracks only templates (`<name>.md.example` and `models.yaml.example`, plus the
 Antigravity agent template `.agents/agents/subagent-general.md.example`). Real `<name>.md` configs win
 over their templates. There is no roster fallback: `models.yaml.example` only shows the format for each
@@ -663,7 +665,10 @@ wake-up through ordinary background commands. Run them from the project director
   settle, starting from now unless `--all` or `--since` is given; `--full` prints log entries
   unchanged. Approval requests are not in the log: use `wait` (or `list_agents`) for those.
 
-**Results log format.** `<state>/sessions.json.results.jsonl` is a supported interface.
+**Watching completions.** Replace direct file tails with `subagent-mcp events --follow --full`
+from the project directory, or add `--cwd /path/to/project`. Restart existing watchers once.
+Use `--since ISO-TIME` to catch up after an outage. The command follows both existing and
+new workers. The original `<state>/sessions.json.results.jsonl` contains only the base worker's turns.
 Each line is one JSON object for a turn that settled, appended before any completion ping:
 
 | Field | Meaning |

@@ -115,3 +115,30 @@ test("with no host running, wait reads each agent's last logged turn", async () 
   assert.equal(missing, WAIT_EXIT.error);
   assert.match(out.at(-1)!, /beta has no recorded result/);
 });
+
+test("an event watcher reads a new generation's first completion and the draining generation's last", async () => {
+  const { readProjectResults } = await import("../src/watch.js");
+  const { hostPaths } = await import("../src/host.js");
+  const { durableJson, lanePaths, manifestPath } = await import("../src/generation-layout.js");
+  const cwd = await mkdtemp(join(tmpdir(), "watch-rolling-"));
+  const paths = hostPaths(cwd);
+  const id = "0123456789abcdef";
+  const next = lanePaths(paths, id);
+  await mkdir(next.directory, { recursive: true });
+  const outcome = (agent_id: string) => line({ agent_id, status: "completed", turn: 1 });
+  await writeFile(resultsLogPath(cwd), outcome("first"));
+  const signal = AbortSignal.timeout(3000);
+  const events = readProjectResults(cwd, { fromStart: true, follow: true, pollMs: 5, signal });
+  try {
+    assert.equal((await events.next()).value.agent_id, "first");
+    await writeFile(next.snapshotPath + ".results.jsonl", outcome("new"));
+    durableJson(manifestPath(paths), { version: 1, active: id, lanes: [
+      { id: "base", build: "a".repeat(64), archived: false }, { id, build: "b".repeat(64), archived: false },
+    ] });
+    assert.equal((await events.next()).value.agent_id, "new");
+    await appendFile(resultsLogPath(cwd), outcome("drained"));
+    assert.equal((await events.next()).value.agent_id, "drained");
+  } finally {
+    await events.return(undefined);
+  }
+});
