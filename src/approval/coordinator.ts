@@ -160,7 +160,11 @@ export class ApprovalCoordinator {
 
     if (entry.settled) return entry.state; // reconciled by a concurrent watchdog expiry
 
-    if (decision === "allow_for_session") {
+    // Codex file-change requests may carry only paths. Never replay permission
+    // for an unidentified edit or a command whose actual text was unavailable.
+    const repeatable = request.backend !== "codex" ||
+      (request.toolName !== "fileChange" && Boolean(request.command?.trim()));
+    if (decision === "allow_for_session" && repeatable) {
       const fingerprints = this.#sessionAllows.get(request.agentId) ?? new Set<string>();
       fingerprints.add(approvalFingerprint(request));
       this.#sessionAllows.set(request.agentId, fingerprints);

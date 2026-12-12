@@ -109,3 +109,31 @@ test("watchdog deterministically expires and fails closed", async () => {
   assert.equal(adapter.approvals[0]?.resolution.decision, "deny");
   assert.match(adapter.approvals[0]?.resolution.message ?? "", /watchdog expired/i);
 });
+
+test("Codex session grants ignore changing RPC IDs but retain the command, cwd and extra permissions", async () => {
+  const { adapter, request } = await setup();
+  const coordinator = new ApprovalCoordinator({ adapterFor: () => adapter });
+  const policy = { allow: [], deny: [], default: "escalate" as const };
+  const command = { ...request, toolName: "commandExecution", input: { itemId: "first", turnId: "one" } };
+  await coordinator.route(command, policy);
+  await coordinator.resolve(request.requestId, "allow_for_session");
+  for (const [id, change] of Object.entries({
+    repeat: {}, changed: { command: "npm run check" }, elsewhere: { cwd: "/other" },
+    expanded: { input: { additionalPermissions: { network: true } } },
+  })) {
+    const next = { ...command, requestId: id, input: { itemId: id, turnId: "two" }, ...change };
+    adapter.emit(request.agentId, "approval.requested", next);
+    const result = await coordinator.route(next, policy);
+    assert.equal(result.status, id === "repeat" ? "resolved" : "pending");
+    if (result.status === "pending") coordinator.cancel(id);
+  }
+});
+
+test("Codex file changes without full patch contents are one-shot", async () => {
+  const { adapter, request } = await setup();
+  const coordinator = new ApprovalCoordinator({ adapterFor: () => adapter });
+  const file = { ...request, toolName: "fileChange", command: undefined, input: {}, paths: ["src/file.ts"] };
+  await coordinator.route(file, { allow: [], deny: [], default: "escalate" });
+  await coordinator.resolve(file.requestId, "allow_for_session");
+  assert.equal(coordinator.sessionFingerprints(file.agentId).size, 0);
+});

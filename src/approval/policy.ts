@@ -51,11 +51,19 @@ export function evaluateApprovalPolicy(
 }
 
 export function approvalFingerprint(request: ApprovalRequest): string {
+  const input = { ...request.input };
+  // The command, cwd and any extra permission/network fields still participate.
+  if (request.backend === "codex" && request.toolName === "commandExecution" && request.command?.trim()) {
+    for (const field of ["itemId", "turnId", "approvalId", "reason"]) delete input[field];
+  }
+  if (request.backend === "claude" && request.toolName === "Bash" && typeof input.command === "string") {
+    delete input.description;
+  }
   const operation = {
     backend: request.backend,
     toolName: request.toolName,
     cwd: resolve(request.cwd),
-    command: request.command, input: request.input, diff: request.diffSummary,
+    command: request.command, input, diff: request.diffSummary,
     paths: requestPaths(request).map((path) => resolve(request.cwd, path)).sort(),
     networkTargets: collectNetworkTargets(request.input).sort(),
   };
