@@ -1,6 +1,6 @@
 import { contextTools, withContextTools } from "./context-tools.js";
 import { dependencyContext } from "./dependencies.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { AppendOnlyJsonlStore } from './storage/jsonl.js';
 import { applySnapshot, capabilities, diffWorktree, discardWorktree, setupWorktree, intersectPermission, createWorktree, removeWorktree, restrictPermission, validator, type WorkingTreeSnapshot, type Worktree } from './execution.js';
 import type { PermissionConfig } from './config/schema.js';
@@ -133,7 +133,15 @@ const MAX_UNDELIVERED_PINGS = 100;
 
 export type ToolAgentState = "starting" | "running" | "needs_approval" | "completed" | "interrupted" | "failed";
 
+// Keep the launch-time boundary in memory. Re-resolving only the parent would
+// let a config edit change the authority of an already-running backend.
+function delegationScope(config: ReturnType<AgentConfigSource["resolveAgent"]>): string {
+  const { reasoningEffort, ...scope } = config;
+  return createHash("sha256").update(JSON.stringify(scope)).digest("hex");
+}
+
 interface AgentRecord {
+  delegationScope?: string;
   childToken?: string;
   resuming?: { cancelled: boolean; launching: boolean; done: Promise<void> };
   cleaning?: boolean;
@@ -1206,6 +1214,10 @@ export class Supervisor {
     const adapter = this.#requireAdapter(resolved.backend);
     const parent = input.parentId === undefined ? undefined : this.#agents.get(input.parentId);
     if (input.parentId !== undefined && parent?.state !== "running") throw new SupervisorError("Inactive delegation parent");
+    if (parent && (parent.meta.permission || resolved.permission.default === "deny" || resolved.permission.mode === "plan" ||
+        parent.delegationScope !== delegationScope(resolved))) {
+      throw new SupervisorError("Nested delegation requires the same eligible agent configuration, backend and model");
+    }
     const ancestors = parent ? [...(parent.meta.ancestors ?? []), parent.id] : [];
     const root = ancestors[0];
     if (root) {
@@ -1215,15 +1227,21 @@ export class Supervisor {
       this.#pendingChildren.set(root, pending + 1);
     }
     if (input.name !== undefined) this.#reservedNames.add(input.name);
-    try {
-      return await this.#launch(input, resolved, adapter, permission, notify, ancestors, parent?.cwd ?? this.#cwd, task);
-    } finally {
+    let reserved = true;
+    const releaseReservation = () => {
+      if (!reserved) return;
+      reserved = false;
       if (root) {
         const left = this.#pendingChildren.get(root)! - 1;
         if (left) this.#pendingChildren.set(root, left);
         else this.#pendingChildren.delete(root);
       }
       if (input.name !== undefined) this.#reservedNames.delete(input.name);
+    };
+    try {
+      return await this.#launch(input, resolved, adapter, permission, notify, ancestors, parent?.cwd ?? this.#cwd, releaseReservation, task);
+    } finally {
+      releaseReservation();
     }
   }
 
@@ -1233,7 +1251,7 @@ export class Supervisor {
   }
 
   async #launch(input: SpawnAgentInput, resolved: ReturnType<AgentConfigSource["resolveAgent"]>,
-    adapter: BackendAdapter, permission: PermissionConfig, notify: NotifyMode, ancestors: string[], cwd: string, task?: PendingTask): Promise<Readonly<Record<string, unknown>>> {
+    adapter: BackendAdapter, permission: PermissionConfig, notify: NotifyMode, ancestors: string[], cwd: string, releaseReservation: () => void, task?: PendingTask): Promise<Readonly<Record<string, unknown>>> {
     const depth = ancestors.length + 1;
     if (depth > MAX_AGENT_DEPTH) throw new SupervisorError(`Cannot spawn below nesting depth ${MAX_AGENT_DEPTH}`);
     const childToken = randomUUID();
@@ -1300,7 +1318,7 @@ export class Supervisor {
       const picked = input.name !== undefined ? { name: input.name } : this.#nextAgentName();
       const name = picked.name;
       const record: AgentRecord = {
-        childToken,
+        childToken, delegationScope: delegationScope(resolved),
         meta: { ancestors, turn: 1, history: [], contextHints: hints, notify, ...(input.codexThread ? { codexThread: input.codexThread } : {}), ...(input.permission ? { permission } : {}), ...(worktree ? { worktree } : {}),
           ...(input.group_id ? { group_id: input.group_id } : {}),
           ...(input.ensemble ? { ensemble: { id: input.ensemble.id, role: input.ensemble.role } } : {}),
@@ -1334,6 +1352,7 @@ export class Supervisor {
       };
       this.#agents.set(record.id, record);
       this.#names.set(name, record.id);
+      releaseReservation();
       this.#usage.recordSpawn(record.backend, record.model);
       this.#pump(record, adapter);
       if (record.state === "starting") record.state = "running";
@@ -1495,6 +1514,9 @@ export class Supervisor {
       ...(timeoutSeconds === null ? {} : { timeoutMs: timeoutSeconds * 1000 }),
       ...(resolved.reasoningEffort === undefined ? {} : { reasoningEffort: resolved.reasoningEffort }),
     });
+    // A warm backend may still be running with the original settings. Never
+    // widen its scope on reload. Restored cold sessions establish a new scope.
+    record.delegationScope ??= delegationScope(resolved);
     // Publish the next turn only after the backend accepts it.
     this.#clearLastError(record);
     if (definition !== undefined) record.meta.agentDefinition = definition;

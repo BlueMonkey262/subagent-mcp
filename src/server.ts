@@ -23,6 +23,7 @@ async function main(): Promise<void> {
     return;
   }
   const nested = !!process.env.SUBAGENT_MCP_DEPTH;
+  const authenticatedChild = !!process.env.SUBAGENT_MCP_CHILD_TOKEN && !!process.env.SUBAGENT_MCP_PARENT_SOCKET;
   const cwd = process.cwd();
   const agentsDirectory = process.env.SUBAGENT_MCP_AGENTS_DIR ?? `${cwd}/.subagents`;
   const models = resolveModelsFile({ cwd });
@@ -40,7 +41,7 @@ async function main(): Promise<void> {
   });
   host.onDetached(createChannelNotifier(server.server));
   host.onEnsemble(createEnsembleChannelNotifier(server.server));
-  await host.connect();
+  if (!nested || authenticatedChild) await host.connect();
   const call = async (method: string, params?: unknown, timeoutMs = 0): Promise<unknown> => {
     const result = await host.call(method, params, timeoutMs);
     // A newer host's tools are already listed here, so its "reconnect for updated tools" warning is moot.
@@ -65,10 +66,11 @@ async function main(): Promise<void> {
     const { host_warning: _moot, ...rest } = result;
     return rest;
   };
-  void catalog.refresh();
+  if (!nested || authenticatedChild) void catalog.refresh();
 
   server.server.registerCapabilities({ tools: { listChanged: true } });
   server.server.setRequestHandler(ListToolsRequestSchema, async () => {
+    if (nested && !authenticatedChild) return { tools: [] };
     await catalog.refresh();
     return {
       tools: catalog.tools.filter(tool => !nested || ["spawn_agent", "wait_for_agents", "get_agent_result", "get_agent_events"].includes(tool.name)).map((tool) => ({
@@ -82,6 +84,7 @@ async function main(): Promise<void> {
     };
   });
   server.server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    if (nested && !authenticatedChild) return failure("Nested delegation is disabled for this backend");
     await catalog.refresh();
     const name = request.params.name;
     const tool = catalog.tools.find((candidate) => candidate.name === name);

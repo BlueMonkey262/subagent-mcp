@@ -849,7 +849,8 @@ counters. Some backends omit tool contents or report only summaries.
 The host assigns each child a short-lived credential and records its ancestry. A running
 agent can start immediate children in its own directory and read or wait on those children
 by ID. Scheduling, ensembles, approvals and host administration stay with the parent client.
-Agents with per-spawn permission restrictions cannot delegate. The shared OpenCode server
+Nested spawns must use the parent's launch configuration, backend and model. Agents with
+a deny default, plan mode or per-spawn permission restrictions cannot delegate. The shared OpenCode server
 cannot attribute nested calls to a session, so its nested bridge is disabled.
 A root counts as level one. Depth is limited to three and each root can launch up to
 12 descendants in total, including completed work. Nested launches fail when capacity is full
