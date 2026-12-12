@@ -4,6 +4,7 @@ import type { Backend, Usage } from "../core/types.js";
 
 export type NormalizedEventData = {
   "thread.started": { readonly threadId: string; readonly turnId?: string };
+  "thread.settings.updated": { readonly threadId: string; readonly approvalsReviewer: "user" | "auto_review" | "guardian_subagent" };
   "message.delta": { readonly text: string };
   "tool.start": {
     readonly toolCallId: string;
@@ -55,6 +56,7 @@ export type NormalizedEventType = keyof NormalizedEventData;
 /** Runtime list of event type names, for validating user input (e.g. a zod enum). Keep in sync with `NormalizedEventData`. */
 export const NORMALIZED_EVENT_TYPES = [
   "thread.started",
+  "thread.settings.updated",
   "message.delta",
   "tool.start",
   "tool.end",

@@ -15,6 +15,7 @@ interface FakeCodexServer {
   readonly child: ChildProcessWithoutNullStreams;
   /** Every `params` object the fake server received, keyed by JSON-RPC method. */
   readonly received: Record<string, Readonly<Record<string, unknown>>[]>;
+  readonly replies: Readonly<Record<string, unknown>>[];
 }
 
 /** A canned reply: `{ result }`, a JSON-RPC `{ error }`, or `{ silent: true }` to never answer. */
@@ -58,6 +59,7 @@ function fakeCodexServer(
   });
 
   const received: Record<string, Readonly<Record<string, unknown>>[]> = {};
+  const replies: Readonly<Record<string, unknown>>[] = [];
   let threadIdCounter = 0;
   let turnCounter = 0;
   let buffer = "";
@@ -70,7 +72,11 @@ function fakeCodexServer(
       newline = buffer.indexOf("\n");
       if (line.trim() === "") continue;
       const message = JSON.parse(line) as { id?: number; method?: string; params?: Readonly<Record<string, unknown>> };
-      if (message.method === undefined || message.id === undefined) continue; // ignore notifications
+      if (message.id === undefined) continue; // ignore notifications
+      if (message.method === undefined) {
+        replies.push(message);
+        continue;
+      }
       const params = message.params ?? {};
       (received[message.method] ??= []).push(params);
       const reply = (result: Readonly<Record<string, unknown>>): void => {
@@ -119,14 +125,14 @@ function fakeCodexServer(
     }
   });
 
-  return { child, received };
+  return { child, received, replies };
 }
 
-async function waitForTurnCompleted(adapter: CodexAdapter, agentId: string): Promise<void> {
+async function waitForTurnCompleted(adapter: CodexAdapter, agentId: string, since = 0): Promise<void> {
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), 2_000);
   try {
-    for await (const event of adapter.events(agentId, { signal: abort.signal }) as AsyncIterable<AgentEvent>) {
+    for await (const event of adapter.events(agentId, { since, signal: abort.signal }) as AsyncIterable<AgentEvent>) {
       if (event.type === "turn.completed") return;
     }
     throw new Error("Timed out waiting for turn.completed");
@@ -214,6 +220,78 @@ test("spawn() omits reasoningEffort entirely when not provided", async () => {
   await adapter.spawn(spawnRequest());
   assert.equal(server.received["turn/start"]?.length, 1);
   assert.ok(!("reasoningEffort" in (server.received["turn/start"]?.[0] ?? {})));
+  assert.deepEqual(server.received["thread/start"]?.[0], {
+    cwd: "/tmp", model: "gpt-5.6-luna", approvalPolicy: "on-request",
+  });
+});
+
+test("Codex sends per-agent approval and sandbox settings on start and both resume paths", async () => {
+  const server = fakeCodexServer({
+    "thread/start": () => ({ result: { thread: { id: "thread-1" }, approvalsReviewer: "auto_review" } }),
+  }, (_turnId, turnNumber) => turnNumber === 2 ? [{
+    method: "thread/settings/updated",
+    params: { threadId: "thread-1", threadSettings: { approvalsReviewer: "user" } },
+  }] : []);
+  const coldServer = fakeCodexServer({
+    "thread/resume": () => ({ result: { thread: { id: "thread-1" }, approvalsReviewer: "auto_review" } }),
+  });
+  const adapter = new CodexAdapter({ spawnProcess: () => server.child });
+  const coldAdapter = new CodexAdapter({ spawnProcess: () => coldServer.child });
+  const env = { SUBAGENT_CODEX_APPROVALS_REVIEWER: "auto_review", SUBAGENT_CODEX_SANDBOX: "workspaceWrite" };
+  const request = spawnRequest({ env });
+  const { agentId } = await adapter.spawn(request);
+  await waitForTurnCompleted(adapter, agentId);
+  const { currentSequence } = adapter.buffer.read(agentId);
+  await adapter.resume({ ...request, agentId, env: { SUBAGENT_CODEX_APPROVALS_REVIEWER: "user", SUBAGENT_CODEX_SANDBOX: "readOnly" } });
+  await waitForTurnCompleted(adapter, agentId, currentSequence);
+  await coldAdapter.resume({ ...request, agentId });
+  await waitForTurnCompleted(coldAdapter, agentId);
+
+  const workspacePolicy = {
+    type: "workspaceWrite", writableRoots: ["/tmp"], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false,
+  };
+  for (const [fixture, threadMethod] of [[server, "thread/start"], [coldServer, "thread/resume"]] as const) {
+    const thread = fixture.received[threadMethod]?.[0];
+    assert.equal(thread?.approvalsReviewer, "auto_review");
+    assert.equal(thread?.sandbox, "workspace-write");
+    assert.ok(!Object.hasOwn(thread ?? {}, "sandboxPolicy"));
+    assert.equal(fixture.received["turn/start"]?.[0]?.approvalsReviewer, "auto_review");
+    assert.deepEqual(fixture.received["turn/start"]?.[0]?.sandboxPolicy, workspacePolicy);
+  }
+  assert.equal(server.received["turn/start"]?.[1]?.approvalsReviewer, "user");
+  assert.deepEqual(server.received["turn/start"]?.[1]?.sandboxPolicy, { type: "readOnly", networkAccess: false });
+  const settings = adapter.buffer.read(agentId, currentSequence).events.find(event => event.type === "thread.settings.updated");
+  assert.deepEqual(settings?.data, { threadId: agentId, approvalsReviewer: "user" });
+  for (const activeAdapter of [adapter, coldAdapter]) {
+    const initial = activeAdapter.buffer.read(agentId).events.find(event => event.type === "thread.settings.updated");
+    assert.deepEqual(initial?.data, { threadId: agentId, approvalsReviewer: "auto_review" });
+  }
+});
+
+test("Codex can select auto-review without overriding the account sandbox", async () => {
+  const server = fakeCodexServer();
+  const adapter = new CodexAdapter({ spawnProcess: () => server.child });
+  await adapter.spawn(spawnRequest({ env: { SUBAGENT_CODEX_APPROVALS_REVIEWER: "auto_review" } }));
+  assert.equal(server.received["thread/start"]?.[0]?.approvalsReviewer, "auto_review");
+  assert.ok(!Object.hasOwn(server.received["thread/start"]?.[0] ?? {}, "sandbox"));
+  assert.ok(!Object.hasOwn(server.received["turn/start"]?.[0] ?? {}, "sandboxPolicy"));
+});
+
+test("Codex denies unsupported permission profiles with a wire reply and a persistent diagnostic", async () => {
+  const server = fakeCodexServer({}, () => [{
+    id: "permission-1",
+    method: "item/permissions/requestApproval",
+    params: { permissions: { network: { enabled: true } } },
+  }]);
+  const adapter = new CodexAdapter({ spawnProcess: () => server.child });
+  const { agentId } = await adapter.spawn(spawnRequest());
+  await waitForTurnCompleted(adapter, agentId);
+  assert.deepEqual(server.replies, [{ id: "permission-1", result: { permissions: {}, scope: "turn" } }]);
+  const { events } = adapter.buffer.read(agentId);
+  assert.ok(!events.some(event => event.type === "approval.requested"));
+  const diagnostic = events.find(event => event.type === "error");
+  assert.equal(diagnostic?.data.code, "CODEX_UNSUPPORTED_PERMISSION_REQUEST");
+  assert.equal(diagnostic?.data.persists, true);
 });
 
 test("resume() on an existing session sends reasoningEffort on the new turn/start", async () => {
