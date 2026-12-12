@@ -238,6 +238,23 @@ function permits(role: HostRole, method: string): boolean {
     "codex_spawn_agent", "codex_send_message", "codex_start_ensemble"].includes(method);
 }
 
+/** Scan each chunk once. Only join fragments when a complete JSON line arrives. */
+class SocketLines {
+  readonly #parts: string[] = [];
+
+  *push(chunk: string): Iterable<string> {
+    let start = 0;
+    for (let end = chunk.indexOf("\n"); end >= 0; end = chunk.indexOf("\n", start)) {
+      this.#parts.push(chunk.slice(start, end));
+      const line = this.#parts.join("");
+      this.#parts.length = 0;
+      start = end + 1;
+      if (line.trim()) yield line;
+    }
+    if (start < chunk.length) this.#parts.push(chunk.slice(start));
+  }
+}
+
 export interface RunningHost {
   /** Broadcast a ping to attached sessions; resolves with how many sockets the write completed on. */
   notify(message: Readonly<Record<string, unknown>>): Promise<number>;
@@ -349,16 +366,10 @@ export async function serveHost(options: {
     let boundToken: string | undefined;
     sockets.add(socket);
     options.onClients?.(sockets.size);
-    const buffer = { text: "" };
+    const buffer = new SocketLines();
     socket.setEncoding("utf8");
     socket.on("data", (chunk: string) => {
-      buffer.text += chunk;
-      let newline = buffer.text.indexOf("\n");
-      while (newline >= 0) {
-        const line = buffer.text.slice(0, newline);
-        buffer.text = buffer.text.slice(newline + 1);
-        newline = buffer.text.indexOf("\n");
-        if (line.trim() === "") continue;
+      for (const line of buffer.push(chunk)) {
         void handleLine(socket, line, options.supervisor, () => {
           if (shuttingDown) return;
           shuttingDown = true;
@@ -985,7 +996,7 @@ export class HostClient {
   readonly #pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
   readonly #detached: Array<(data: Readonly<Record<string, unknown>>) => void> = [];
   readonly #ensemble: Array<(data: Readonly<Record<string, unknown>>) => void> = [];
-  #buffer = "";
+  readonly #buffer = new SocketLines();
   #nextId = 1;
   #closed = false;
   /** The host's `hello` when this client connected: its build, and whether it was kept as stale or newer. */
@@ -1058,13 +1069,7 @@ export class HostClient {
   }
 
   #onData(chunk: string): void {
-    this.#buffer += chunk;
-    let newline = this.#buffer.indexOf("\n");
-    while (newline >= 0) {
-      const line = this.#buffer.slice(0, newline);
-      this.#buffer = this.#buffer.slice(newline + 1);
-      newline = this.#buffer.indexOf("\n");
-      if (line.trim() === "") continue;
+    for (const line of this.#buffer.push(chunk)) {
       let message: unknown;
       try {
         message = JSON.parse(line);
