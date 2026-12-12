@@ -193,7 +193,6 @@ function digest(d: Record<string, unknown>): string[] {
 // The project the session started in. Relative $.fs paths follow the session's current directory, which a
 // shell `cd` can move (into the mod folder, say), so project files are read by absolute path from here.
 let projectDir = ''
-const inProject = (path: string) => (projectDir === '' ? path : `${projectDir.replace(/\/$/, '')}/${path}`)
 
 // The models.yaml the server loaded, from list_models. The server resolves it in one place
 // (SUBAGENT_MCP_MODELS_FILE, then the project, then the install), so the panel never guesses:

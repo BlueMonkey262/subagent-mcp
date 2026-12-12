@@ -35,7 +35,8 @@ const server = (on: Parameters<Parameters<typeof test>[1]>[1], agents: Record<st
   const calls: { tool: string; args: Record<string, unknown> }[] = []
   on('mcp.call', (_, e) => {
     calls.push({ tool: e.tool, args: e.args })
-    const body = e.tool === 'list_agents' ? { agents } : e.tool === 'list_models' ? { models_file: '/project/.subagents/models.yaml' } : {}
+    const body = e.tool === 'get_dashboard' && update === UPDATE ? { agents, latest: UPDATE.latest }
+      : e.tool === 'list_agents' ? { agents } : e.tool === 'list_models' ? { models_file: '/project/.subagents/models.yaml' } : {}
     return { value: { content: [{ type: 'text', text: JSON.stringify(body) }], structuredContent: body } }
   })
   on('command.register', () => ({ value: { command: 'subagent-mcp' } }))
