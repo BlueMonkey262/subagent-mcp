@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { realpathSync } from "node:fs";
-import { chmod, lstat, mkdir } from "node:fs/promises";
+import { constants, closeSync, fstatSync, openSync, readFileSync, realpathSync, type Stats } from "node:fs";
+import { chmod, lstat, mkdir, open } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 
@@ -20,4 +20,40 @@ export async function privateDirectory(directory: string): Promise<void> {
   const info = await lstat(directory);
   if (!info.isDirectory() || info.uid !== process.getuid?.()) throw new Error(`Unsafe state directory: ${directory}`);
   if (info.mode & 0o077) await chmod(directory, 0o700);
+}
+
+
+// State files must be regular, user-owned files. Opening with O_NOFOLLOW also checks the
+// file that is actually read if a symlink is substituted after a pathname check.
+function checkPrivateFile(path: string, info: Stats): void {
+  if (!info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o022) !== 0) {
+    throw new Error(`Unsafe state file: ${path}`);
+  }
+}
+
+export async function assertPrivateFile(path: string): Promise<void> {
+  try { checkPrivateFile(path, await lstat(path)); }
+  catch (error) {
+    if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+  }
+}
+
+export async function readPrivateFile(path: string): Promise<string> {
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    checkPrivateFile(path, await file.stat());
+    return await file.readFile("utf8");
+  } finally {
+    await file.close();
+  }
+}
+
+export function readPrivateFileSync(path: string): string {
+  const file = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    checkPrivateFile(path, fstatSync(file));
+    return readFileSync(file, "utf8");
+  } finally {
+    closeSync(file);
+  }
 }

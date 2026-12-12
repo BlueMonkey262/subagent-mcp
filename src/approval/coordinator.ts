@@ -38,6 +38,7 @@ export type RoutedApproval =
 
 export interface ApprovalCoordinatorOptions {
   readonly adapterFor: (request: ApprovalRequest) => BackendAdapter;
+  readonly requestKey?: (request: ApprovalRequest) => string;
   readonly watchdogMs?: number;
   readonly clock?: Clock;
   readonly onWatchdogError?: (error: unknown, request: ApprovalRequest) => void;
@@ -48,12 +49,14 @@ export class ApprovalCoordinator {
   readonly #entries = new Map<string, PendingEntry>();
   readonly #sessionAllows = new Map<string, Set<string>>();
   readonly #adapterFor: (request: ApprovalRequest) => BackendAdapter;
+  readonly requestKey: (request: ApprovalRequest) => string;
   readonly #watchdogMs: number;
   readonly #clock: Clock;
   readonly #onWatchdogError: ((error: unknown, request: ApprovalRequest) => void) | undefined;
 
   constructor(options: ApprovalCoordinatorOptions) {
     this.#adapterFor = options.adapterFor;
+    this.requestKey = options.requestKey ?? (request => request.requestId);
     this.#watchdogMs = options.watchdogMs ?? APPROVAL_WATCHDOG_MS;
     this.#clock = options.clock ?? systemClock;
     this.#onWatchdogError = options.onWatchdogError;
@@ -78,7 +81,8 @@ export class ApprovalCoordinator {
     if (evaluation.decision === "escalate") {
       return { status: "pending", state: this.park(request), evaluation };
     }
-    if (this.#entries.has(request.requestId)) {
+    const key = this.requestKey(request);
+    if (this.#entries.has(key)) {
       throw new ApprovalError(`Approval request ${request.requestId} is already known`, {
         requestId: request.requestId,
       });
@@ -90,7 +94,7 @@ export class ApprovalCoordinator {
       state: { status: "resolving", request, decision },
       settled: false,
     };
-    this.#entries.set(request.requestId, entry);
+    this.#entries.set(key, entry);
     await this.#adapterFor(request).approve(request.agentId, {
       requestId: request.requestId,
       decision,
@@ -108,7 +112,8 @@ export class ApprovalCoordinator {
   }
 
   park(request: ApprovalRequest): ApprovalState {
-    if (this.#entries.has(request.requestId)) {
+    const key = this.requestKey(request);
+    if (this.#entries.has(key)) {
       throw new ApprovalError(`Approval request ${request.requestId} is already known`, {
         requestId: request.requestId,
       });
@@ -122,8 +127,8 @@ export class ApprovalCoordinator {
     const entry: PendingEntry = { state, settled: false, deadlineMs: expiresAtMs };
     // One absolute deadline, armed here and never reset by resolve(): the watchdog stays
     // live through the "resolving" status too, so a hung backend reply cannot park forever.
-    entry.timer = this.#clock.setTimeout(() => void this.#expire(request.requestId), this.#watchdogMs);
-    this.#entries.set(request.requestId, entry);
+    entry.timer = this.#clock.setTimeout(() => void this.#expire(key), this.#watchdogMs);
+    this.#entries.set(key, entry);
     return state;
   }
 
@@ -144,7 +149,7 @@ export class ApprovalCoordinator {
     entry.state = { status: "resolving", request, decision };
 
     const resolution: ApprovalResolution = {
-      requestId,
+      requestId: request.requestId,
       decision: decision === "allow_for_session" ? "allow" : decision,
       ...(message === undefined ? {} : { message }),
     };
@@ -223,7 +228,7 @@ export class ApprovalCoordinator {
     entry.settled = true;
     try {
       await this.#adapterFor(request).approve(request.agentId, {
-        requestId,
+        requestId: request.requestId,
         decision: "deny",
         message: `Approval watchdog expired after ${this.#watchdogMs}ms`,
       });

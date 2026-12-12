@@ -1,6 +1,7 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
+import type { GenerationState } from "./generation-state.js";
 import type { Allowance } from "./config/schema.js";
 import { providerOf } from "./core/providers.js";
 import { BACKENDS, type Backend } from "./core/types.js";
@@ -69,57 +70,59 @@ export class UsageLedger {
   #usage = emptySnapshot();
   #write: Promise<void> = Promise.resolve();
 
-  constructor(private readonly path?: string) {}
+  constructor(private readonly path?: string, private readonly shared?: GenerationState) {}
 
   async load(): Promise<void> {
-    if (this.path === undefined) return;
+    if (this.path === undefined || this.shared?.readUsage() !== undefined) return;
     try {
-      const parsed: unknown = JSON.parse(await readFile(this.path, "utf8"));
-      if (!isRecord(parsed)) return;
-      const next = emptySnapshot();
-      for (const backend of BACKENDS) {
-        const raw = parsed[backend];
-        if (!isRecord(raw)) continue;
-        next[backend] = {
-          ...ZERO(),
-          ...readTotals(raw),
-          models: readModels(raw["models"]),
-          providers: readModels(raw["providers"]),
-        };
-      }
-      this.#usage = next;
+      this.#usage = decodeUsage(await readFile(this.path, "utf8"));
     } catch (error) {
       if (!isEnoent(error)) throw error;
     }
+    this.shared?.initializeUsage(JSON.stringify(this.#usage));
   }
 
   snapshot(): UsageSnapshot {
-    return structuredClone(this.#usage);
+    return this.shared ? decodeUsage(this.shared.readUsage()) : structuredClone(this.#usage);
+  }
+
+  #update(apply: () => void): void {
+    if (this.shared) {
+      this.shared.updateUsage(body => {
+        this.#usage = decodeUsage(body);
+        apply();
+        return JSON.stringify(this.#usage);
+      });
+    } else {
+      apply();
+      this.#schedule();
+    }
   }
 
   recordSpawn(backend: Backend, model: string): void {
-    const totals = this.#model(backend, model);
-    totals.spawns += 1;
-    const provider = this.#provider(backend, providerOf(backend, model));
-    if (provider) provider.spawns += 1;
-    this.#usage[backend].spawns += 1;
-    this.#schedule();
+    this.#update(() => {
+      this.#model(backend, model).spawns += 1;
+      const provider = this.#provider(backend, providerOf(backend, model));
+      if (provider) provider.spawns += 1;
+      this.#usage[backend].spawns += 1;
+    });
   }
 
   recordResume(backend: Backend, model: string): void {
-    const totals = this.#model(backend, model);
-    totals.resumes += 1;
-    const provider = this.#provider(backend, providerOf(backend, model));
-    if (provider) provider.resumes += 1;
-    this.#usage[backend].resumes += 1;
-    this.#schedule();
+    this.#update(() => {
+      this.#model(backend, model).resumes += 1;
+      const provider = this.#provider(backend, providerOf(backend, model));
+      if (provider) provider.resumes += 1;
+      this.#usage[backend].resumes += 1;
+    });
   }
 
   recordToolOutput(backend: Backend, model: string, bytes: number): void {
-    for (const totals of [this.#usage[backend], this.#model(backend, model)]) {
-      totals.toolOutputBytes = (totals.toolOutputBytes ?? 0) + bytes;
-    }
-    this.#schedule();
+    this.#update(() => {
+      for (const totals of [this.#usage[backend], this.#model(backend, model)]) {
+        totals.toolOutputBytes = (totals.toolOutputBytes ?? 0) + bytes;
+      }
+    });
   }
 
   recordTurn(
@@ -139,12 +142,13 @@ export class UsageLedger {
       if (extracted.estimated) totals.estimatedCostUsd += extracted.costUsd;
       else totals.costUsd += extracted.costUsd;
     };
-    apply(this.#model(backend, model));
-    apply(this.#usage[backend]);
-    const reported = isRecord(usage) && typeof usage["provider"] === "string" && usage["provider"] !== "" ? usage["provider"] : undefined;
-    const provider = this.#provider(backend, reported ?? providerOf(backend, model));
-    if (provider) apply(provider);
-    this.#schedule();
+    this.#update(() => {
+      apply(this.#model(backend, model));
+      apply(this.#usage[backend]);
+      const reported = isRecord(usage) && typeof usage["provider"] === "string" && usage["provider"] !== "" ? usage["provider"] : undefined;
+      const provider = this.#provider(backend, reported ?? providerOf(backend, model));
+      if (provider) apply(provider);
+    });
   }
 
   #model(backend: Backend, model: string): UsageTotals {
@@ -174,6 +178,22 @@ export class UsageLedger {
     await writeFile(temporary, `${JSON.stringify(this.#usage, null, 2)}\n`, "utf8");
     await rename(temporary, this.path);
   }
+}
+
+function decodeUsage(body: string | undefined): UsageSnapshot {
+  const parsed: unknown = body === undefined ? undefined : JSON.parse(body);
+  const usage = emptySnapshot();
+  if (!isRecord(parsed)) return usage;
+  for (const backend of BACKENDS) {
+    const raw = parsed[backend];
+    if (!isRecord(raw)) continue;
+    usage[backend] = {
+      ...readTotals(raw),
+      models: readModels(raw["models"]),
+      providers: readModels(raw["providers"]),
+    };
+  }
+  return usage;
 }
 
 export function remainingAllowances(

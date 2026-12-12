@@ -4,7 +4,7 @@
   "type": "module",
   "description": "A resumable, approval-aware MCP bridge for Claude Code, Codex, OpenCode, Cursor and Antigravity subagents.",
   "engines": {
-    "node": ">=22"
+    "node": "^22.13.0 || >=23.4.0"
   },
   "bin": {
     "subagent-mcp": "bin/subagent-mcp"

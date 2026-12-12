@@ -324,17 +324,34 @@ export const TOOL_CATALOG: readonly ToolDefinition[] = [
     format: "compact",
   },
   {
+    name: "host_status",
+    title: "Host status",
+    description: "Show the active, draining and archived host generations, their work counts, and the prepared rollback build.",
+    inputSchema: {},
+    format: "pretty",
+    timeoutMs: 10_000,
+  },
+  {
+    name: "upgrade_host",
+    title: "Upgrade host",
+    description: "Switch new work to a build explicitly prepared by the operator with subagent-mcp host prepare. Running work keeps its owner. With rollback, switch new work back to the previous build.",
+    inputSchema: {
+      build: z.string().regex(/^[a-f0-9]{64}$/).optional().describe("Prepared build ID"),
+      rollback: z.boolean().optional().describe("Stage the previously active build instead"),
+    },
+    format: "pretty",
+  },
+  {
     name: "restart_host",
     title: "Restart host",
     description:
-      "Restart this project's subagent-mcp host so it runs the subagent-mcp code currently on disk (after a " +
-      "rebuild). Agent records, results and usage are kept, and queued or scheduled (`start_at`/`delay_seconds`) " +
+      "Restart this project's subagent-mcp host. The rolling router keeps the selected build. Use upgrade_host to select a prepared build. " +
+      "Agent records, results and usage are kept, and queued or scheduled (`start_at`/`delay_seconds`) " +
       "tasks persist so a restart is safe for them; the replacement host re-arms their timers and the result " +
       "reports `scheduled_tasks_preserved`. Undelivered pings are kept too. Always refused while any agent is running, waiting " +
       "for a slot, or waiting for approval. Also refused when the host already runs the code on disk, or when " +
       "other Claude Code sessions are connected to it (restarting would disconnect them); ask the user before " +
-      "passing `force: true` to override those two. Reconnecting with `/mcp` already reloads an idle host that no " +
-      "other session uses; use this when a `host_warning` says the host is on an older build. After a restart this " +
+      "passing `force: true` to override those two. After a restart this " +
       "connection lists the new host's tools and tells Claude Code the tool list changed.",
     inputSchema: {
       force: z.boolean().optional().describe("Restart even if the code is unchanged or other sessions are connected"),
@@ -420,7 +437,13 @@ export class ServedCatalog {
         // The host moved on to another build while this fetch ran: that build's refresh decides.
         if (this.#checked !== build) return;
         // A malformed answer is treated like a host without tool_catalog.
-        await this.#serve(isToolList(answer) ? answer.tools : catalogJson(), build, isToolList(answer));
+        const native = isToolList(answer);
+        const tools = native ? [
+          ...answer.tools,
+          ...catalogJson(TOOL_CATALOG.filter(tool => (tool.name === "host_status" || tool.name === "upgrade_host") &&
+            !answer.tools.some(remote => remote.name === tool.name))),
+        ] : catalogJson();
+        await this.#serve(tools, build, native);
       } catch (error) {
         if (this.#checked !== build) return;
         if (/Unknown host method/.test(error instanceof Error ? error.message : String(error))) {

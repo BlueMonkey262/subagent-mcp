@@ -3,11 +3,12 @@ import { deliverCodexPing } from "./codex-notify.js";
 import { catalogJson, TOOL_CATALOG, validateToolInput } from "./tool-catalog.js";
 import { spawn } from "node:child_process";
 import { createHash, randomBytes, createHmac } from "node:crypto";
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { constants, closeSync, openSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 
 import { dirname, join } from "node:path";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 
 import { AdapterRegistry } from "./adapters/adapter.js";
@@ -32,10 +33,13 @@ import type { ListAgentsInput, AgentSnapshot, SendMessageInput, SpawnAgentInput,
 import { Supervisor as SupervisorClass } from "./supervisor.js";
 import { EnsembleManager } from "./ensemble/manager.js";
 import { RoutingHistory } from "./routing/history.js";
-import { projectKey, projectState, privateDirectory } from "./storage/private.js";
+import { assertPrivateFile, projectKey, projectState, privateDirectory, readPrivateFile } from "./storage/private.js";
 import { z } from "zod";
-import { checkForUpdate } from "./update-check.js";
+import { checkForUpdate, currentVersion } from "./update-check.js";
 import { UsageLedger } from "./usage.js";
+import { durableJson, lanePaths, missing } from "./generation-layout.js";
+import type { WorkerView } from "./generation-wire.js";
+import type { SharedSupervisorState } from "./supervisor.js";
 
 export const HOST_PROTOCOL = 3;
 
@@ -91,6 +95,9 @@ export function diskBuildInfo(): BuildInfo {
 
 export interface HostHello {
   readonly protocol?: number;
+  readonly router?: number;
+  readonly artifact?: string;
+  readonly version?: string;
   readonly pid?: number;
   readonly build?: string;
   readonly builtAt?: number;
@@ -117,6 +124,7 @@ export type HostDisposition = "keep" | "newer" | "stale" | "replace" | "refuse";
 export function hostDisposition(hello: HostHello, local: BuildInfo): HostDisposition {
   // Scheduled/queued tasks are persisted and re-armed by the replacement, so they do not count as busy.
   const busy = (hello.active ?? 0) > 0 || (hello.waiting ?? 0) > 0;
+  if (hello.router !== undefined && hello.protocol === HOST_PROTOCOL) return "keep";
   if (hello.protocol !== HOST_PROTOCOL) return busy ? "refuse" : "replace";
   if (hello.build === local.build) return "keep";
   if (typeof hello.builtAt === "number" && hello.builtAt > local.builtAt) return "newer";
@@ -127,7 +135,7 @@ export function hostDisposition(hello: HostHello, local: BuildInfo): HostDisposi
 const IDLE_EXIT_MS = 60_000;
 /** After a failed first connection, how long a tool call waits before trying the host again. */
 const RECONNECT_RETRY_MS = 30_000;
-const CONNECT_WAIT_MS = 8_000;
+const CONNECT_WAIT_MS = 25_000;
 const RECORDED_HOST_WAIT_MS = 2_000;
 /** Bound on re-flushing pings that were enqueued while an attach_session was already flushing. */
 const ATTACH_FLUSH_ROUNDS = 5;
@@ -221,9 +229,9 @@ export function hostPaths(cwd: string): HostPaths {
 
 export type HostRole = "owner" | "observe" | "approve" | "delegate";
 const observation = new Set(["hello", "tool_catalog", "list_agents", "get_dashboard", "get_agent_events",
-  "get_agent_result", "get_agent_diff", "get_ensemble", "wait_for_agents", "list_models", "list_agent_configs"]);
+  "get_agent_result", "get_agent_diff", "host_status", "get_ensemble", "wait_for_agents", "list_models", "list_agent_configs"]);
 
-function roleKey(secret: string, role: HostRole): string {
+export function roleKey(secret: string, role: HostRole): string {
   return createHmac("sha256", secret).update(role).digest("hex");
 }
 
@@ -231,7 +239,7 @@ export async function hostCredential(socketPath: string, role: HostRole): Promis
   return roleKey(await readFile(socketPath + ".key", "utf8"), role);
 }
 
-function permits(role: HostRole, method: string): boolean {
+export function permits(role: HostRole, method: string): boolean {
   if (role === "owner" || observation.has(method)) return true;
   if (role === "approve") return method === "resolve_approval";
   return role === "delegate" && ["spawn_agent", "send_message", "start_ensemble",
@@ -239,7 +247,7 @@ function permits(role: HostRole, method: string): boolean {
 }
 
 /** Scan each chunk once. Only join fragments when a complete JSON line arrives. */
-class SocketLines {
+export class SocketLines {
   readonly #parts: string[] = [];
 
   *push(chunk: string): Iterable<string> {
@@ -279,6 +287,8 @@ export async function serveHost(options: {
   readonly shuttingDown?: () => boolean;
   /** Bound on one ping write, exposed so tests can exercise a stalled peer quickly. */
   readonly sendTimeoutMs?: number;
+  /** Worker socket accepts only live delegation credentials. The coordinator uses fork IPC. */
+  readonly childrenOnly?: boolean;
 }): Promise<RunningHost> {
   if (dirname(options.socketPath) !== join("/tmp", `subagent-mcp-${process.getuid!()}`)) {
     throw new Error("Use hostPaths(cwd).socketPath for the private host socket");
@@ -286,7 +296,7 @@ export async function serveHost(options: {
   await privateDirectory(dirname(options.socketPath));
   options.supervisor.setHostSocket(options.socketPath);
   const secret = randomBytes(32).toString("hex");
-  const roles = new Map((["owner", "observe", "approve", "delegate"] as const).map(role => [roleKey(secret, role), role]));
+  const roles = new Map(options.childrenOnly ? [] : (["owner", "observe", "approve", "delegate"] as const).map(role => [roleKey(secret, role), role]));
   const sockets = new Set<Socket>();
   const attached = new Set<Socket>();
   let shuttingDown = false;
@@ -407,12 +417,9 @@ export async function serveHost(options: {
       resolve();
     });
   });
-  const keyPath = options.socketPath + ".key";
-  const temporary = keyPath + "." + process.pid;
   try {
     await chmod(options.socketPath, 0o600);
-    await writeFile(temporary, secret, { mode: 0o600, flag: "wx" });
-    await rename(temporary, keyPath);
+    if (!options.childrenOnly) await publishHostKey(options.socketPath, secret);
   } catch (error) {
     server.close();
     throw error;
@@ -439,6 +446,13 @@ export async function serveHost(options: {
       return new Promise((resolve) => server.close(() => resolve()));
     },
   };
+}
+
+export async function publishHostKey(socketPath: string, secret: string): Promise<void> {
+  const keyPath = socketPath + ".key";
+  const temporary = keyPath + "." + process.pid;
+  await writeFile(temporary, secret, { mode: 0o600, flag: "wx" });
+  await rename(temporary, keyPath);
 }
 
 /** Attach to the project host, starting one if this working directory does not already have one. */
@@ -468,6 +482,9 @@ export async function connectHost(options: {
     await waitForExit(existing.stoppedPid, RECORDED_HOST_WAIT_MS);
   }
 
+  if (await socketIsListening(join(tmpdir(), `subagent-mcp-${projectKey(options.cwd).slice(0, 16)}.sock`))) {
+    throw new Error("An unauthenticated protocol 2 host still owns work. Let it drain and stop it using its original client before reconnecting.");
+  }
   const owner = await liveHostOwner(paths);
   if (owner !== undefined) {
     const deadline = Date.now() + RECORDED_HOST_WAIT_MS;
@@ -487,15 +504,18 @@ export async function connectHost(options: {
       throw new Error(
         `subagent-mcp host pid ${owner.pid} recorded in ${owner.source} is still running, but its socket ` +
           `at ${paths.socketPath} is unreachable. Refusing to start a duplicate; stop pid ${owner.pid}, ` +
-          "then ask the user to run `/mcp` and reconnect subagent-mcp.",
+          "using its original client after its work drains, then reconnect subagent-mcp.",
       );
     }
   }
+  if (await socketIsListening(paths.socketPath) && await probeHost(paths.socketPath).then(probe => probe.state === "occupied")) {
+    throw new Error("The host socket is occupied without authenticated protocol 3. Let the legacy host drain and stop it using its original client before reconnecting.");
+  }
   await startDaemon(options, paths);
-  return waitForHost(paths.socketPath);
+  return waitForHost(paths);
 }
 
-const RESTART_EXIT_WAIT_MS = 10_000;
+const RESTART_EXIT_WAIT_MS = 22_000;
 /** Bounded retry backoff for the attach_session handshake. */
 const ATTACH_RETRY_DELAYS_MS = [250, 500, 1_000, 2_000] as const;
 
@@ -520,14 +540,14 @@ export class HostSession {
 
   constructor(readonly options: Parameters<typeof connectHost>[0]) {}
 
-  /** Called after every (re)connection to a host, which may run a different build than before. */
+  /** Called after reconnecting or when the router announces a new catalog identity. */
   onAttach(listener: () => void): void {
     this.#onConnect.push(listener);
   }
 
   /** The connected host's build id, if it reported one. */
   hostBuild(): string | undefined {
-    return this.#client?.host?.build;
+    return this.#client?.host?.artifact ?? this.#client?.host?.build;
   }
 
   #reconnect(): Promise<void> {
@@ -590,7 +610,15 @@ export class HostSession {
     if (client === undefined) {
       throw this.#error ?? new Error("subagent-mcp host is not connected. Ask the user to run `/mcp` and then reconnect subagent-mcp.");
     }
-    const result = await client.call(method, params, timeoutMs);
+    let result: unknown;
+    try {
+      result = await client.call(method, params, timeoutMs);
+    } catch (error) {
+      if (!(error instanceof Error) || !error.message.includes("Unknown host method")) throw error;
+      if (method === "host_status") return { mode: "legacy", ...await client.call("hello", undefined, 2_000) as HostHello };
+      if (method === "upgrade_host") throw new Error("This host predates rolling upgrades. Use restart_host after its running work finishes to install the router.");
+      throw error;
+    }
     if (method === "hello" && isRecord(result) && result["attached"] === 0) this.#attached = false;
     // A failed attach must not strand this connection for good: retry after the next successful call.
     if (this.#wantsAttach && !this.#attached && this.#attachInFlight === undefined) {
@@ -610,7 +638,7 @@ export class HostSession {
   warning(): string | undefined {
     const host = this.#client?.host;
     const local = buildInfo();
-    if (host === undefined || host.build === local.build) return undefined;
+    if (host?.router !== undefined || host === undefined || host.build === local.build) return undefined;
     if (typeof host.builtAt === "number" && host.builtAt > local.builtAt) {
       return "The subagent-mcp host runs newer code than this MCP connection. Ask the user to run `/mcp` and " +
         "reconnect subagent-mcp to load updated tool definitions.";
@@ -642,7 +670,7 @@ export class HostSession {
             "Ask the user, then pass force: true to restart anyway.",
         );
       }
-      await client.call("shutdown", undefined, 5_000);
+      await client.call("shutdown", hello.router === undefined ? undefined : { force }, 8_000);
       client.close();
       this.#client = undefined;
       const pid = positiveInteger(hello.pid);
@@ -683,6 +711,10 @@ export class HostSession {
     this.#attachInFlight = undefined;
     for (const listener of this.#detached) client.onDetached(listener);
     for (const listener of this.#ensemble) client.onEnsemble(listener);
+    client.onHostChanged(() => {
+      if (client !== this.#client) return;
+      for (const listener of this.#onConnect) listener();
+    });
     // #18's listeners (refresh the served catalog after a reconnect/restart) ...
     for (const listener of this.#onConnect) listener();
     // ... and main's ping-consumer re-attach, which retries on this new connection.
@@ -778,43 +810,98 @@ export async function drainNotifierTasks(
   }
 }
 
-export async function runHost(): Promise<void> {
-  const cwd = process.cwd();
-  const agentsDirectory = process.env.SUBAGENT_MCP_AGENTS_DIR ?? join(cwd, ".subagents");
-  const models = resolveModelsFile({ cwd });
-  const modelsFileChecked = parseModelsFileChecked(process.env[MODELS_FILE_CHECKED_ENV]) ?? models.checked;
-  const paths = hostPaths(cwd);
+interface WorkerHostOptions {
+  readonly socketPath: string;
+  readonly lane: string;
+  readonly staged: boolean;
+  readonly shared: SharedSupervisorState;
+  notify(message: Readonly<Record<string, unknown>>): Promise<number>;
+}
+
+export interface WorkerRuntime {
+  inspect(): WorkerView;
+  call(method: string, input: unknown): Promise<unknown>;
+  flushNotifications(): Promise<number>;
+  pauseSchedules(): boolean;
+  resumeSchedules(): void;
+  shutdown(): Promise<void>;
+}
+
+export async function claimHostSocket(paths: HostPaths): Promise<boolean> {
   await privateDirectory(paths.directory);
   await privateDirectory(dirname(paths.socketPath));
 
+  if (await socketIsListening(join(tmpdir(), `subagent-mcp-${projectKey(process.cwd()).slice(0, 16)}.sock`))) return false;
   const firstProbe = await probeHost(paths.socketPath);
   if (firstProbe.state === "live") {
     if (firstProbe.pid !== undefined) await refreshLockForOwner(paths.lockPath, firstProbe.pid);
-    return;
+    return false;
   }
-  if (firstProbe.state === "occupied") return;
+  if (firstProbe.state === "occupied") return false;
   const recordedPid = await readHostPid(paths.pidPath);
   if (recordedPid !== undefined && recordedPid !== process.pid && isAlive(recordedPid)) {
     await refreshLockForOwner(paths.lockPath, recordedPid);
-    return;
+    return false;
   }
   const starterPid = positiveInteger(process.env.SUBAGENT_MCP_STARTER_PID);
-  if (!await acquireHostLock(paths.lockPath, process.pid, starterPid)) return;
+  if (!await acquireHostLock(paths.lockPath, process.pid, starterPid)) return false;
   const lockedProbe = await probeHost(paths.socketPath);
   if (lockedProbe.state !== "stale") {
     if (lockedProbe.pid !== undefined) await refreshLockForOwner(paths.lockPath, lockedProbe.pid);
     else await removeOwnedLock(paths.lockPath, process.pid);
-    return;
+    return false;
   }
   await rm(paths.socketPath, { force: true }).catch(() => undefined);
 
+  return true;
+}
+
+export async function releaseHostSocket(paths: HostPaths): Promise<void> {
+  if (!await ownsHostPaths(paths, process.pid)) return;
+  await rm(paths.socketPath, { force: true });
+  await removeOwnedLock(paths.lockPath, process.pid);
+  if (await readHostPid(paths.pidPath) === process.pid) await rm(paths.pidPath, { force: true });
+}
+
+export async function recordHostSocket(paths: HostPaths): Promise<void> {
+  await writeFile(paths.pidPath, `${JSON.stringify({ pid: process.pid, protocol: HOST_PROTOCOL, socketPath: paths.socketPath })}\n`, { mode: 0o600 });
+  await refreshLockForOwner(paths.lockPath, process.pid);
+}
+
+export async function runHost(): Promise<void> {
+  const paths = hostPaths(process.cwd());
+  if (!await claimHostSocket(paths)) return;
+  await runHostRuntime(paths);
+}
+
+export async function runWorkerHost(options: WorkerHostOptions): Promise<WorkerRuntime> {
+  const base = hostPaths(process.cwd());
+  if (options.lane !== "base") await privateDirectory(join(base.directory, "lanes"));
+  const paths = lanePaths(base, options.lane);
+  await privateDirectory(paths.directory);
+  await assertPrivateFile(paths.usagePath);
+  await assertPrivateFile(paths.snapshotPath + ".results.jsonl");
+  await assertPrivateFile(join(base.directory, "routing-history.jsonl"));
+  await privateDirectory(join(paths.directory, "ensembles"));
+  return runHostRuntime({ ...paths, socketPath: options.socketPath }, options);
+}
+
+async function runHostRuntime(paths: HostPaths, worker?: WorkerHostOptions): Promise<WorkerRuntime> {
+  const cwd = process.cwd();
+  const agentsDirectory = process.env.SUBAGENT_MCP_AGENTS_DIR ?? join(cwd, ".subagents");
+  const models = resolveModelsFile({ cwd });
+  const modelsFileChecked = parseModelsFileChecked(process.env[MODELS_FILE_CHECKED_ENV]) ?? models.checked;
   const live = new LiveConfig({
     agentsDirectory,
     modelsFile: models.path,
     modelsFileChecked,
   });
   await live.reload();
-  const usage = new UsageLedger(paths.usagePath);
+  if (worker?.staged && live.configWarning() !== undefined) {
+    live.close();
+    throw new Error(`Candidate configuration failed: ${live.configWarning()}`);
+  }
+  const usage = new UsageLedger(paths.usagePath, worker?.shared.admission.state);
   await usage.load();
   const claude = new ClaudeAdapter();
   const codex = new CodexAdapter();
@@ -830,10 +917,11 @@ export async function runHost(): Promise<void> {
   let notifierActivity = Date.now();
   const supervisor = new SupervisorClass({
     registry: live,
+    ...(worker ? { shared: worker.shared } : {}),
     adapters: new AdapterRegistry([claude, codex, opencode, antigravity, cursor, copilot, vibe]),
     cwd,
     usage,
-    updateCachePath: join(paths.directory, "update.json"),
+    updateCachePath: join(projectState(cwd), "update.json"),
     maxConcurrent: live.maxConcurrent(),
     staleAgentMs: live.staleAgentMs(),
     scheduledGraceMs: live.scheduledGraceMs(),
@@ -852,9 +940,8 @@ export async function runHost(): Promise<void> {
           }
           return;
         }
-        const delivered = endpoint === undefined
-          ? 0
-          : await endpoint.notify({ event: "detached", data: result }).catch(() => 0);
+        const notify = worker?.notify ?? endpoint?.notify;
+        const delivered = notify === undefined ? 0 : await notify({ event: "detached", data: result }).catch(() => 0);
         if (delivered === 0) {
           await supervisor.enqueueUndeliveredPing(result).catch(() => undefined);
           // The session is attached but the broadcast write failed; retry from the persisted queue.
@@ -878,12 +965,21 @@ export async function runHost(): Promise<void> {
     supervisor.checkLiveness();
   });
   const { agents, pending, undeliveredPings } = await readSnapshot(paths.snapshotPath);
+  if (worker) {
+    const owners = new Set([...agents.map(agent => agent.id),
+      ...pending.filter(task => task.state === "queued" || task.state === "starting").map(task => task.id)]);
+    worker.shared.admission.state.reconcileNames(worker.lane, owners);
+  }
   supervisor.restore(agents);
-  // Load queued state into memory before persistence is enabled: an interrupted startup must not
-  // write an empty snapshot over the pending tasks and pings still on disk.
+  // Workers persist launch claims before arming work. Restore the event cursor on a clean handoff.
+  if (worker) {
+    try {
+      supervisor.restoreEvents(JSON.parse(await readPrivateFile(paths.snapshotPath + ".events.json")));
+    } catch (error) { if (!missing(error)) throw error; }
+  }
   supervisor.restoreUndeliveredPings(undeliveredPings);
-  supervisor.restorePending(pending);
-  supervisor.enablePersistence(paths.snapshotPath);
+  supervisor.restorePending(pending, worker === undefined);
+  supervisor.enablePersistence(paths.snapshotPath, worker === undefined);
   await supervisor.recoverResults();
   await supervisor.flushSnapshot();
   // Retry failed Codex deliveries, including pings restored after a host restart. The shared
@@ -891,12 +987,13 @@ export async function runHost(): Promise<void> {
   const codexPingTimer = setInterval(() => void supervisor.flushUndeliveredPings(deliverCodexPing).catch(() => undefined), 10_000);
   codexPingTimer.unref();
   void supervisor.flushUndeliveredPings(deliverCodexPing).catch(() => undefined);
-  const history = new RoutingHistory(join(paths.directory, "routing-history.jsonl"));
+  const history = new RoutingHistory(join(worker ? projectState(cwd) : paths.directory, "routing-history.jsonl"), worker?.shared.admission.state);
   await history.load().catch((error) => process.stderr.write(`subagent-mcp: routing history unreadable: ${String(error)}\n`));
   ensembles = new EnsembleManager({
     supervisor,
     cwd,
     history,
+    ...(worker ? { admission: worker.shared.admission } : {}),
     directory: join(paths.directory, "ensembles"),
     onSettled: async (event) => {
       if (typeof event["codex_thread"] === "string") {
@@ -906,25 +1003,31 @@ export async function runHost(): Promise<void> {
       }
       // A probe/CLI socket is not a consumer; only an attached session can receive the event.
       // Returning false leaves the record's notification pending for the next attach_session.
+      if (worker) return (await worker.notify({ event: "ensemble", data: event })) > 0;
       if (endpoint === undefined || endpoint.attached === 0) return false;
       return (await endpoint.notify({ event: "ensemble", data: event })) > 0;
     },
   });
-  await ensembles.restore().catch((error) => process.stderr.write(`subagent-mcp: ensemble restore failed: ${String(error)}\n`));
+  await ensembles.restore().catch((error) => {
+    if (worker) throw error;
+    process.stderr.write(`subagent-mcp: ensemble restore failed: ${String(error)}\n`);
+  });
 
   const runUpdateCheck = (): void => {
+    if (worker) return;
     void checkForUpdate({ memoryDirectory: paths.directory }).catch(() => undefined);
   };
   runUpdateCheck();
-  const updateTimer = setInterval(runUpdateCheck, 24 * 60 * 60 * 1_000);
-  updateTimer.unref();
+  const updateTimer = worker ? undefined : setInterval(runUpdateCheck, 24 * 60 * 60 * 1_000);
+  updateTimer?.unref();
   const livenessTimer = setInterval(() => supervisor.checkLiveness(), 5_000);
   livenessTimer.unref();
 
   let shuttingDown = false;
   let idleTimer: NodeJS.Timeout | undefined;
-  const shutdown = async (): Promise<void> => {
-    if (shuttingDown) return;
+  let shutdownPromise: Promise<void> | undefined;
+  const shutdown = (): Promise<void> => shutdownPromise ??= stop();
+  const stop = async (): Promise<void> => {
     shuttingDown = true;
     if (idleTimer !== undefined) clearTimeout(idleTimer);
     clearInterval(updateTimer);
@@ -944,23 +1047,26 @@ export async function runHost(): Promise<void> {
       vibe.closeAll(),
     ]).catch(() => undefined);
     await drainNotifierTasks(notifierTasks, NOTIFIER_DRAIN_TIMEOUT_MS, NOTIFIER_SETTLE_MS, () => notifierActivity);
-    const ownsPaths = await ownsHostPaths(paths, process.pid);
+    const ownsPaths = worker !== undefined || await ownsHostPaths(paths, process.pid);
     // Persist the final snapshot before closing the endpoint or removing the socket/pid/lock. Once
     // those are gone a replacement host can start, and it must not later be overwritten by ours.
-    await supervisor.flushSnapshot().catch(() => undefined);
+    if (worker) {
+      await ensembles?.flush();
+      await supervisor.flushSnapshot();
+      durableJson(paths.snapshotPath + ".events.json", supervisor.eventCheckpoint());
+    } else {
+      await supervisor.flushSnapshot().catch(() => undefined);
+    }
+    ensembles?.close();
     // Nothing may write after this point: a task that outlived quiesce must not race a replacement
     // host with a stale snapshot.
     supervisor.closePersistence();
     // net.Server.close() unlinks Unix sockets, so an orphan must exit without closing a replacement's path.
     if (ownsPaths) await endpoint?.close();
-    if (ownsPaths && await ownsHostPaths(paths, process.pid)) {
-      await rm(paths.socketPath, { force: true }).catch(() => undefined);
-      await removeOwnedLock(paths.lockPath, process.pid);
-      if (await readHostPid(paths.pidPath) === process.pid) {
-        await rm(paths.pidPath, { force: true }).catch(() => undefined);
-      }
+    if (!worker) {
+      if (ownsPaths) await releaseHostSocket(paths);
+      process.exit(0);
     }
-    process.exit(0);
   };
   const scheduleIdle = (clients: number): void => {
     if (idleTimer !== undefined) clearTimeout(idleTimer);
@@ -981,14 +1087,71 @@ export async function runHost(): Promise<void> {
     supervisor,
     ensembles,
     modelsFile: models.path,
-    onClients: scheduleIdle,
+    ...(worker ? { childrenOnly: true } : { onClients: scheduleIdle }),
     onShutdown: () => void shutdown(),
     shuttingDown: () => shuttingDown,
   });
-  await writeFile(paths.pidPath, `${JSON.stringify({ pid: process.pid, protocol: HOST_PROTOCOL, socketPath: paths.socketPath })}\n`);
-  await refreshLockForOwner(paths.lockPath, process.pid);
-  process.on("SIGINT", () => void shutdown());
-  process.on("SIGTERM", () => void shutdown());
+  if (!worker) {
+    await recordHostSocket(paths);
+    process.on("SIGINT", () => void shutdown());
+    process.on("SIGTERM", () => void shutdown());
+  }
+  if (worker && !worker.staged) supervisor.armPending();
+  const manager = ensembles;
+  const context: DispatchContext = {
+    authorize: () => true,
+    parentId: () => undefined,
+    clients: () => 0,
+    attached: () => 0,
+    attach: async () => ({}),
+    shuttingDown: () => shuttingDown,
+    ensembles: manager,
+    modelsFile: models.path,
+  };
+  return {
+    shutdown,
+    pauseSchedules() {
+      const counts = supervisor.concurrency(true);
+      return counts.active === 0 && counts.waiting === 0 && !manager.hasActive() && supervisor.pauseSchedules();
+    },
+    resumeSchedules: () => supervisor.resumeSchedules(),
+    async flushNotifications() {
+      if (!worker) return 0;
+      const delivered = await supervisor.flushUndeliveredPings(result => typeof result.codex_thread === "string" ? false
+        : worker.notify({ event: "detached", data: result }).then(count => count > 0));
+      await manager.deliverPending();
+      return delivered;
+    },
+    inspect() {
+      const agents = supervisor.listAgents();
+      const concurrency = supervisor.concurrency(true);
+      const configWarning = live.configWarning();
+      const storageError = supervisor.storageError();
+      const liveWork = concurrency.active > 0 || concurrency.waiting > 0 || manager.hasActive() ||
+        agents.some(agent => ["starting", "running", "needs_approval"].includes(String(agent.state)));
+      return {
+        hello: { protocol: HOST_PROTOCOL, pid: process.pid, version: currentVersion(), ...HOST_BUILD },
+        agents,
+        aliases: supervisor.taskAliases(),
+        ensembles: manager.listRecords(),
+        overview: manager.overview(Number.MAX_SAFE_INTEGER),
+        concurrency,
+        live: liveWork,
+        busy: liveWork || supervisor.hasPendingWork() || supervisor.hasUndeliveredCodexPings(),
+        pendingNotifications: supervisor.hasUndeliveredClaudePings() || manager.hasPendingNotification(),
+        pendingCodexNotifications: supervisor.hasUndeliveredCodexPings(),
+        ...(configWarning === undefined ? {} : { configWarning }),
+        ...(storageError === undefined ? {} : { storageError }),
+      };
+    },
+    async call(method, input) {
+      if (shuttingDown) throw new Error("Generation is shutting down");
+      if (method === "@activate") { worker?.shared.admission.activate(); supervisor.armPending(); return; }
+      if (method === "@bind_dependency") return supervisor.dependencyBinding(requiredString(input as Record<string, unknown>, "agent"));
+      if (method === "@check_dependency") return supervisor.dependencyOutcome(input as Parameters<Supervisor["dependencyOutcome"]>[0]);
+      return dispatch(supervisor, method, input, context);
+    },
+  };
 }
 
 export class HostClient {
@@ -997,6 +1160,7 @@ export class HostClient {
   readonly #detached: Array<(data: Readonly<Record<string, unknown>>) => void> = [];
   readonly #ensemble: Array<(data: Readonly<Record<string, unknown>>) => void> = [];
   readonly #buffer = new SocketLines();
+  readonly #hostChanged: (() => void)[] = [];
   #nextId = 1;
   #closed = false;
   /** The host's `hello` when this client connected: its build, and whether it was kept as stale or newer. */
@@ -1045,6 +1209,8 @@ export class HostClient {
     this.#ensemble.push(listener);
   }
 
+  onHostChanged(listener: () => void): void { this.#hostChanged.push(listener); }
+
   call(method: string, params?: unknown, timeoutMs = 0): Promise<unknown> {
     if (this.#closed) return Promise.reject(new Error("subagent-mcp host connection is closed"));
     const id = this.#nextId++;
@@ -1077,6 +1243,11 @@ export class HostClient {
         continue;
       }
       if (!isRecord(message)) continue;
+      if (message.event === "host_changed" && isRecord(message.data) && message.data.router !== undefined) {
+        this.host = message.data as HostHello;
+        for (const listener of this.#hostChanged) listener();
+        continue;
+      }
       if (message["event"] === "detached" && isRecord(message["data"])) {
         for (const listener of this.#detached) listener(message["data"]);
         continue;
@@ -1201,6 +1372,10 @@ async function dispatch(supervisor: Supervisor, method: string, params: unknown,
       };
     case "attach_session":
       return context.attach();
+    case "host_status":
+      return { mode: "legacy", protocol: HOST_PROTOCOL, pid: process.pid, ...HOST_BUILD, ...supervisor.concurrency() };
+    case "upgrade_host":
+      throw new Error("This host predates rolling upgrades. Use restart_host after its running work finishes to install the router.");
     case "spawn_agent": {
       // Ensemble membership is trusted state the ensemble manager sets in-process, never tool input.
       const { ensemble: _ensemble, worktree_snapshot: _snapshot, ...spawn } = input;
@@ -1290,22 +1465,33 @@ async function startDaemon(
 ): Promise<void> {
   const acquired = await acquireHostLock(paths.lockPath, process.pid);
   if (!acquired) return;
-  const child = spawn(process.execPath, [options.scriptPath], {
-    cwd: options.cwd,
-    detached: true,
-    stdio: "ignore",
-    env: {
-      ...process.env,
-      SUBAGENT_MCP_HOST: "1",
-      SUBAGENT_MCP_STARTER_PID: String(process.pid),
-      SUBAGENT_MCP_AGENTS_DIR: options.agentsDirectory,
-      [MODELS_FILE_ENV]: options.modelsFile,
-      [MODELS_FILE_CHECKED_ENV]: JSON.stringify(options.modelsFileChecked ?? [options.modelsFile]),
-    },
-  });
+  await assertPrivateFile(paths.logPath);
+  const log = openSync(paths.logPath, constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | constants.O_NOFOLLOW, 0o600);
+  const env = { ...process.env };
+  delete env.NODE_OPTIONS;
+  delete env.NODE_PATH;
+  delete env.SUBAGENT_MCP_HOST;
+  let child: ReturnType<typeof spawn>;
+  try {
+    child = spawn(process.execPath, [options.scriptPath], {
+      cwd: options.cwd,
+      detached: true,
+      stdio: ["ignore", "ignore", log],
+      env: {
+        ...env,
+        SUBAGENT_MCP_ROUTER: "1",
+        SUBAGENT_MCP_STARTER_PID: String(process.pid),
+        SUBAGENT_MCP_AGENTS_DIR: options.agentsDirectory,
+        [MODELS_FILE_ENV]: options.modelsFile,
+        [MODELS_FILE_CHECKED_ENV]: JSON.stringify(options.modelsFileChecked ?? [options.modelsFile]),
+      },
+    });
+  } finally {
+    closeSync(log);
+  }
+  child.on("error", () => void removeOwnedLock(paths.lockPath, child.pid ?? process.pid));
   child.unref();
   if (child.pid !== undefined) await writeFile(join(paths.lockPath, "pid"), String(child.pid));
-  child.on("error", () => void removeOwnedLock(paths.lockPath, process.pid));
 }
 
 async function acquireHostLock(lockPath: string, ownerPid: number, inheritedPid?: number): Promise<boolean> {
@@ -1372,7 +1558,8 @@ async function probeHost(socketPath: string): Promise<{
   try {
     client = await HostClient.connect(socketPath, 250);
   } catch (error) {
-    return { state: isErrno(error, "ENOENT") || isErrno(error, "ECONNREFUSED") ? "stale" : "occupied" };
+    if (!isErrno(error, "ENOENT") && !isErrno(error, "ECONNREFUSED")) return { state: "occupied" };
+    return { state: await socketIsListening(socketPath) ? "occupied" : "stale" };
   }
   try {
     const hello = await client.call("hello", undefined, 2_000) as { pid?: number };
@@ -1385,6 +1572,16 @@ async function probeHost(socketPath: string): Promise<{
   }
 }
 
+async function socketIsListening(path: string): Promise<boolean> {
+  return new Promise(resolve => {
+    const socket = createConnection(path);
+    const finish = (occupied: boolean) => { socket.destroy(); resolve(occupied); };
+    socket.setTimeout(250, () => finish(true));
+    socket.once("connect", () => finish(true));
+    socket.once("error", error => finish(!isErrno(error, "ENOENT") && !isErrno(error, "ECONNREFUSED")));
+  });
+}
+
 async function liveHostOwner(paths: HostPaths): Promise<{ readonly pid: number; readonly source: string } | undefined> {
   const hostPid = await readHostPid(paths.pidPath);
   if (hostPid !== undefined && isAlive(hostPid)) return { pid: hostPid, source: paths.pidPath };
@@ -1392,7 +1589,7 @@ async function liveHostOwner(paths: HostPaths): Promise<{ readonly pid: number; 
   return lockPid !== undefined && isAlive(lockPid) ? { pid: lockPid, source: join(paths.lockPath, "pid") } : undefined;
 }
 
-async function ownsHostPaths(paths: HostPaths, pid: number): Promise<boolean> {
+export async function ownsHostPaths(paths: HostPaths, pid: number): Promise<boolean> {
   const hostPid = await readHostPid(paths.pidPath);
   if (hostPid !== undefined && hostPid !== pid && isAlive(hostPid)) return false;
   const lockPid = await readLockPid(paths.lockPath);
@@ -1429,7 +1626,7 @@ async function readLockPid(lockPath: string): Promise<number | undefined> {
 
 async function readHostPid(path: string): Promise<number | undefined> {
   try {
-    const parsed: unknown = JSON.parse(await readFile(path, "utf8"));
+    const parsed: unknown = JSON.parse(await readPrivateFile(path));
     return isRecord(parsed) ? positiveInteger(parsed["pid"]) : undefined;
   } catch {
     return undefined;
@@ -1441,27 +1638,30 @@ async function waitForExit(pid: number, timeoutMs: number): Promise<void> {
   while (Date.now() < deadline && isAlive(pid)) await delay(25);
 }
 
-async function waitForHost(socketPath: string): Promise<HostClient> {
+async function waitForHost(paths: HostPaths): Promise<HostClient> {
+  const { socketPath } = paths;
   const deadline = Date.now() + CONNECT_WAIT_MS;
   let lastError: unknown;
   while (Date.now() < deadline) {
+    let client: HostClient | undefined;
     try {
-      const client = await HostClient.connect(socketPath, 300);
+      client = await HostClient.connect(socketPath, 300);
       const hello = await client.call("hello", undefined, 2_000) as HostHello;
       if (hello.protocol !== HOST_PROTOCOL) {
-        client.close();
         throw new Error(`subagent-mcp host protocol is ${String(hello.protocol)}, this client speaks ${HOST_PROTOCOL}`);
       }
       client.host = hello;
       return client;
     } catch (error) {
+      client?.close();
       lastError = error;
+      if (Date.now() > deadline - CONNECT_WAIT_MS + 450 && !await liveHostOwner(paths)) break;
       await delay(50);
     }
   }
   const detail = lastError instanceof Error ? lastError.message : String(lastError);
   throw new Error(
-    `subagent-mcp host did not come up. ${detail} Ask the user to run \`/mcp\` and then reconnect subagent-mcp.`,
+    `subagent-mcp host did not come up. ${detail} See ${paths.logPath}. Ask the user to run \`/mcp\` and then reconnect subagent-mcp.`,
   );
 }
 
@@ -1479,14 +1679,15 @@ const savedTask = z.strictObject({
       commit: gitObjectId, base: gitObjectId, dirty: z.boolean(), submodules: z.boolean().optional(),
     }).optional(),
   }),
-  dependencies: z.array(z.strictObject({ agent: z.string().min(1), turn: z.number().int().positive() })),
+  dependencies: z.array(z.strictObject({ agent: z.string().min(1), turn: z.number().int().positive(), lane: z.string().regex(/^(base|[a-f0-9]{16})$/).optional() })),
+  launch_claimed: z.boolean().optional(),
   start_at: z.iso.datetime().optional(), notify: z.enum(["always", "never", "on_failure"]).optional(),
   result: z.record(z.string(), z.unknown()).optional(),
 });
 
 export async function readSnapshot(path: string) {
   let data: string;
-  try { data = await readFile(path, "utf8"); }
+  try { data = await readPrivateFile(path); }
   catch (error) {
     if (isErrno(error, "ENOENT")) return { agents: [], pending: [], undeliveredPings: [] };
     throw error;
@@ -1502,7 +1703,8 @@ export async function readSnapshot(path: string) {
   for (const task of parsed.pending) {
     if (task.state !== "starting" && task.state !== "queued") continue;
     const input: Record<string, unknown> = task.input;
-    if ((!task.start_at && !task.dependencies.length) || input.delay_seconds !== undefined ||
+    if ((task.state === "queued" && task.launch_claimed === true) ||
+        (!task.start_at && !task.dependencies.length) || input.delay_seconds !== undefined ||
         (input.start_at !== undefined && input.start_at !== task.start_at) ||
         (Array.isArray(input.depends_on) && input.depends_on.length !== task.dependencies.length)) {
       throw new Error("Inconsistent queued task in host snapshot");
@@ -1510,6 +1712,11 @@ export async function readSnapshot(path: string) {
   }
   return { ...parsed, pending: parsed.pending as unknown as Parameters<Supervisor["restorePending"]>[0] };
 }
+
+const savedPermission = z.strictObject({
+  allow: z.array(z.string()), deny: z.array(z.string()), default: z.enum(["allow", "deny", "escalate"]),
+  mode: z.enum(["auto", "manual", "acceptEdits", "plan", "dontAsk", "bypassPermissions"]).optional(),
+});
 
 function isSnapshot(value: unknown): value is AgentSnapshot {
   return isRecord(value)
@@ -1524,6 +1731,8 @@ function isSnapshot(value: unknown): value is AgentSnapshot {
     && (value.timeoutSeconds === null || typeof value.timeoutSeconds === "number")
     && (value.meta === undefined || (isRecord(value.meta) && Number.isSafeInteger(value.meta.turn)
       && Array.isArray(value.meta.history) && value.meta.history.every(isRecord)
+      && (value.meta.permission === undefined || savedPermission.safeParse(value.meta.permission).success)
+      && (value.meta.permissionCeiling === undefined || savedPermission.safeParse(value.meta.permissionCeiling).success)
       && (value.meta.ancestors === undefined || z.array(z.string()).max(2).safeParse(value.meta.ancestors).success)))
     && typeof value["createdAt"] === "string"
     && typeof value["updatedAt"] === "string";
@@ -1538,7 +1747,7 @@ async function readPid(path: string): Promise<number | undefined> {
   }
 }
 
-function isAlive(pid: number): boolean {
+export function isAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
@@ -1576,6 +1785,6 @@ function isErrno(error: unknown, code: string): boolean {
   return error instanceof Error && "code" in error && error.code === code;
 }
 
-function delay(ms: number): Promise<void> {
+export function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }

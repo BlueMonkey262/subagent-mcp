@@ -14,10 +14,16 @@ import {
 } from "./channel.js";
 import { resolveModelsFile } from "./config/models-file.js";
 import { HostSession, runHost } from "./host.js";
+import { installRoot } from "./install-paths.js";
 import { attachSessionAfterInitialize } from "./session.js";
 import { ServedCatalog, TOOL_CATALOG, validateToolInput } from "./tool-catalog.js";
 
 async function main(): Promise<void> {
+  if (process.env.SUBAGENT_MCP_ROUTER === "1") {
+    const { runHostRouter } = await import("./host-router.js");
+    await runHostRouter(installRoot());
+    return;
+  }
   if (process.env.SUBAGENT_MCP_HOST === "1") {
     await runHost();
     return;

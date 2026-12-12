@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 
 import type { EnsembleManager } from "./ensemble/manager.js";
+import { FINAL_STATUSES, type EnsembleStatus } from "./ensemble/types.js";
 import type { Supervisor } from "./supervisor.js";
 
 export interface DashboardInput {
@@ -24,8 +25,22 @@ const RECENTLY_SETTLED_MS = 15 * 60_000;
  * back while nothing moves.
  */
 export function buildDashboard(supervisor: Supervisor, ensembles: EnsembleManager | undefined, input: DashboardInput = {}): Readonly<Record<string, unknown>> {
+  return dashboardView({
+    agents: supervisor.listAgents(),
+    ensembles: ensembles?.overview(Math.min(20, Math.max(0, input.ensembles ?? 5))) ?? [],
+    concurrency: supervisor.concurrency(),
+  }, input);
+}
+
+type Row = Readonly<Record<string, unknown>>;
+
+export function dashboardView(data: {
+  agents: readonly Row[];
+  ensembles: readonly Row[];
+  concurrency: unknown;
+}, input: DashboardInput, extra: Row = {}): Readonly<Record<string, unknown>> {
   const recent = Math.min(50, Math.max(0, input.recent ?? 10));
-  const all = supervisor.listAgents();
+  const all = data.agents;
   const live = all.filter((agent) => LIVE.has(String(agent.state)));
   const cutoff = Date.now() - RECENTLY_SETTLED_MS;
   const finished = all.filter((agent) => !LIVE.has(String(agent.state)))
@@ -38,11 +53,15 @@ export function buildDashboard(supervisor: Supervisor, ensembles: EnsembleManage
       command: agent.command, reason: agent.reason, expires_at: agent.expires_at,
       ...(agent.ensemble_id === undefined ? {} : { ensemble_id: agent.ensemble_id }),
     }));
+  const open = data.ensembles.filter(ensemble => !FINAL_STATUSES.has(ensemble.status as EnsembleStatus));
+  const done = data.ensembles.filter(ensemble => FINAL_STATUSES.has(ensemble.status as EnsembleStatus))
+    .slice(0, Math.max(0, (input.ensembles ?? 5) - open.length));
   const body = {
+    ...extra,
     agents,
     approvals,
-    ensembles: ensembles?.overview(Math.min(20, Math.max(0, input.ensembles ?? 5))) ?? [],
-    concurrency: supervisor.concurrency(),
+    ensembles: [...open, ...done],
+    concurrency: data.concurrency,
   };
   // Liveness timestamps are recomputed on every read (see Supervisor#livenessView), so they move
   // even when nothing happened. Leave them out of the revision or a poller would never see

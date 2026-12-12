@@ -40,6 +40,36 @@ function daemonOptions(cwd: string): {
   };
 }
 
+async function startStandalone(cwd: string): Promise<HostClient> {
+  const options = daemonOptions(cwd);
+  const child = spawn(process.execPath, [options.scriptPath], {
+    cwd,
+    stdio: "ignore",
+    detached: true,
+    env: {
+      ...process.env,
+      SUBAGENT_MCP_HOST: "1",
+      SUBAGENT_MCP_AGENTS_DIR: options.agentsDirectory,
+      SUBAGENT_MCP_MODELS_FILE: options.modelsFile,
+    },
+  });
+  child.unref();
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline && child.exitCode === null) {
+    const client = await HostClient.connect(hostPaths(cwd).socketPath, 100).catch(() => undefined);
+    if (client) {
+      try {
+        const hello = await client.call("hello", undefined, 500) as { pid: number };
+        assert.equal(hello.pid, child.pid);
+        return client;
+      } catch { client.close(); }
+    }
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  child.kill("SIGTERM");
+  throw new Error("Standalone host fixture did not start");
+}
+
 async function waitForChild(child: ChildProcess, timeoutMs = 5_000): Promise<number | null> {
   if (child.exitCode !== null) return child.exitCode;
   return new Promise((resolve, reject) => {
@@ -102,7 +132,7 @@ async function stopDaemon(cwd: string): Promise<void> {
   const paths = hostPaths(cwd);
   const client = await HostClient.connect(paths.socketPath, 300).catch(() => undefined);
   if (client !== undefined) {
-    await client.call("shutdown").catch(() => undefined);
+    await client.call("shutdown", { force: true }).catch(() => undefined);
     client.close();
   }
   const killIfOther = async (pid: number): Promise<void> => {
@@ -263,22 +293,21 @@ test("a second host process backs off without disturbing the first", { timeout: 
   }
 });
 
-test("an older host shutdown preserves a newer host socket and lock", { timeout: 20_000 }, async () => {
+test("an older standalone host shutdown preserves a newer host socket and lock", { timeout: 20_000 }, async () => {
   const cwd = await mkdtemp(join(tmpdir(), "subagent-host-ownership-"));
-  const options = daemonOptions(cwd);
   const paths = hostPaths(cwd);
   let older: HostClient | undefined;
   let newer: HostClient | undefined;
   let fresh: HostClient | undefined;
   try {
-    older = await connectHost(options);
+    older = await startStandalone(cwd);
     const oldHello = await older.call("hello") as { pid: number };
 
     await rm(paths.socketPath, { force: true });
     await rm(paths.lockPath, { recursive: true, force: true });
     await rm(paths.pidPath, { force: true });
 
-    newer = await connectHost(options);
+    newer = await startStandalone(cwd);
     const newHello = await newer.call("hello") as { pid: number };
     assert.notEqual(newHello.pid, oldHello.pid);
 
@@ -472,13 +501,13 @@ test("hostDisposition: replace only an older, idle host no other session uses; n
   assert.match(buildInfo().build, /^[0-9a-f]{16}$|^unknown$/);
 });
 
-test("reconnecting replaces an idle host on an older build", { timeout: 20_000 }, async () => {
+test("reconnecting migrates an idle standalone host to the router", { timeout: 20_000 }, async () => {
   const cwd = await mkdtemp(join(tmpdir(), "subagent-host-rebuild-"));
   const options = daemonOptions(cwd);
   await mkdir(options.agentsDirectory, { recursive: true });
   try {
     const before = await withBuildEnv(buildEnv("build-a", 1_000), async () => {
-      const client = await connectHost(options);
+      const client = await startStandalone(cwd);
       const hello = await client.call("hello") as { pid: number; build: string; clients: number };
       client.close();
       return hello;
@@ -506,7 +535,7 @@ test("a host another session is using is kept, and restart_host refuses without 
   let sessionA: HostClient | undefined;
   const sessionB = new HostSession(options);
   try {
-    sessionA = await withBuildEnv(buildEnv("build-a", 1_000), () => connectHost(options));
+    sessionA = await withBuildEnv(buildEnv("build-a", 1_000), () => startStandalone(cwd));
     const first = await sessionA.call("hello") as { pid: number };
     await withBuildEnv({ ...buildEnv("build-b", 2_000), SUBAGENT_MCP_DISK_BUILD_ID: "build-b" }, async () => {
       await sessionB.connect();
@@ -531,7 +560,7 @@ test("a host newer than the connecting proxy is never downgraded", { timeout: 20
   await mkdir(options.agentsDirectory, { recursive: true });
   try {
     const newer = await withBuildEnv(buildEnv("build-new", 2_000), async () => {
-      const client = await connectHost(options);
+      const client = await startStandalone(cwd);
       const hello = await client.call("hello") as { pid: number };
       client.close();
       return hello;
@@ -773,7 +802,14 @@ test("the MCP server lists the catalog, forwards calls, and reports bad argument
   const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
   const { TOOL_CATALOG } = await import("../src/tool-catalog.js");
   const client = new Client({ name: "test", version: "0" });
-  const transport = new StdioClientTransport({ command: process.execPath, args: [serverPath], cwd, env: { ...process.env, SUBAGENT_MCP_UPDATE_CHECK: "0" } as Record<string, string> });
+  const env = {
+    ...process.env,
+    SUBAGENT_MCP_UPDATE_CHECK: "0",
+    SUBAGENT_MCP_AGENTS_DIR: daemonOptions(cwd).agentsDirectory,
+    SUBAGENT_MCP_MODELS_FILE: daemonOptions(cwd).modelsFile,
+  } as Record<string, string>;
+  for (const flag of ["HOST", "ROUTER", "STARTER_PID", "DEPTH", "CHILD_TOKEN", "PARENT_SOCKET"]) delete env[`SUBAGENT_MCP_${flag}`];
+  const transport = new StdioClientTransport({ command: process.execPath, args: [serverPath], cwd, env });
   try {
     await client.connect(transport);
     const listed = await client.listTools();
@@ -1111,7 +1147,7 @@ test("shutdown waits for an in-flight settle before writing the final snapshot",
   process.env.SUBAGENT_TEST_PING_ID = pingId;
   let client: HostClient | undefined;
   try {
-    client = await connectHost(daemonOptions(cwd));
+    client = await startStandalone(cwd);
     const hello = await client.call("hello") as { pid: number };
     process.kill(hello.pid, "SIGUSR2");
     // Let the signal handler start the async notifier, which stays in flight for 400ms.
@@ -1158,7 +1194,7 @@ test("shutdown drains pings from agents interrupted by closeAll before the final
   process.env.SUBAGENT_TEST_ORDER_PATH = orderPath;
   let client: HostClient | undefined;
   try {
-    client = await connectHost(daemonOptions(cwd));
+    client = await startStandalone(cwd);
     const hello = await client.call("hello") as { pid: number };
     await client.call("shutdown");
     client.close();
@@ -1205,7 +1241,7 @@ test("shutdown writes the final snapshot before removing the socket, pid, and lo
   process.env.SUBAGENT_TEST_ORDER_PATH = orderPath;
   let client: HostClient | undefined;
   try {
-    client = await connectHost(daemonOptions(cwd));
+    client = await startStandalone(cwd);
     const hello = await client.call("hello") as { pid: number };
     await client.call("shutdown");
     client.close();
