@@ -209,7 +209,8 @@ test("accountOf names a non-default CODEX_HOME, and providerInfo queries that ho
 test("spawn() sends reasoningEffort on turn/start when provided", async () => {
   const server = fakeCodexServer();
   const adapter = new CodexAdapter({ spawnProcess: () => server.child, initTimeoutMs: 2_000 });
-  await adapter.spawn(spawnRequest({ reasoningEffort: "xhigh" }));
+  await adapter.spawn(spawnRequest({ reasoningEffort: "xhigh", systemPrompt: "brief report" }));
+  assert.match(JSON.stringify(server.received["turn/start"]), /brief report.*do the thing/);
   assert.equal(server.received["turn/start"]?.length, 1);
   assert.equal(server.received["turn/start"]?.[0]?.reasoningEffort, "xhigh");
 });
@@ -551,4 +552,28 @@ test("providerInfo: a hung section times out on its own and a child ignoring SIG
   assert.match(String((info["errors"] as Record<string, string>)["account_usage"]), /timed out/);
   assert.deepEqual((server.child as unknown as { signals: string[] }).signals, ["SIGTERM", "SIGKILL"]);
   });
+});
+
+test("Codex approval handles are unique across servers reusing wire ID zero", async () => {
+  const sessions = await Promise.all([0, 1].map(async () => {
+    const message = { id: 0, method: "item/commandExecution/requestApproval", params: { itemId: "cmd", command: "pwd" } };
+    const server = fakeCodexServer({}, () => [message, message, { hold: true }]);
+    const adapter = new CodexAdapter({ spawnProcess: () => server.child, initTimeoutMs: 2_000 });
+    const { agentId } = await adapter.spawn(spawnRequest());
+    await new Promise(resolve => setImmediate(resolve));
+    const events = adapter.buffer.read(agentId).events.filter(event => event.type === "approval.requested");
+    assert.equal(events.length, 1);
+    const { requestId } = events[0]!.data as { requestId: string };
+    return { adapter, agentId, requestId, server };
+  }));
+  const [first, second] = sessions;
+  assert.notEqual(first!.requestId, second!.requestId);
+  await assert.rejects(first!.adapter.approve(first!.agentId, { requestId: second!.requestId, decision: "allow" }), /No pending/);
+  for (const { adapter, agentId, requestId, server } of sessions) {
+    const replies: unknown[] = [];
+    server.child.stdin.on("data", chunk => replies.push(JSON.parse(String(chunk))));
+    await adapter.approve(agentId, { requestId, decision: "allow" });
+    assert.deepEqual(replies, [{ id: 0, result: { decision: "accept" } }]);
+    server.child.emit("exit", 0, null);
+  }
 });

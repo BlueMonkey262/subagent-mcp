@@ -1,3 +1,5 @@
+import { initialPrompt } from "../../prompt-policy.js";
+import { backendEnvironment } from "../environment.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { execFile, spawn as nodeSpawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { promisify } from "node:util";
@@ -178,7 +180,7 @@ export class OpenCodeAdapter implements BackendAdapter {
     this.#sessions.set(sessionId, session);
     this.#emit(sessionId, "thread.started", { threadId: sessionId, turnId: session.turnId });
     session.pumpDone = this.#pump(baseUrl, sessionId, session);
-    await this.#sendPrompt(baseUrl, sessionId, session, request.model, request.prompt, request.timeoutMs);
+    await this.#sendPrompt(baseUrl, sessionId, session, request.model, initialPrompt(request), request.timeoutMs);
     return { agentId: sessionId, turnId: session.turnId, backend: this.backend };
   }
 
@@ -364,7 +366,7 @@ export class OpenCodeAdapter implements BackendAdapter {
     try {
       const { stdout } = await execFileAsync(this.#options.executable, ["--version"], {
         timeout: 10_000,
-        env: { ...process.env, ...this.#options.env },
+        env: { ...backendEnvironment("opencode", this.#options.env) },
       });
       const major = Number.parseInt(/(\d+)\.\d+\.\d+/.exec(stdout)?.[1] ?? "", 10);
       return Number.isFinite(major) && major >= 2 ? "v2" : "v1";
@@ -391,7 +393,7 @@ export class OpenCodeAdapter implements BackendAdapter {
     // `--pure` exists only on v1's `serve`; v2 rejects it ("Unknown flag") and exits before listening.
     const serveArgs = ["serve", "--hostname", this.#options.hostname, "--port", "0", ...(protocol === "v1" ? ["--pure"] : [])];
     const child = nodeSpawn(this.#options.executable, serveArgs, {
-      env: { ...process.env, ...this.#options.env, ...(password === undefined ? {} : { OPENCODE_SERVER_PASSWORD: password }) },
+      env: { ...backendEnvironment("opencode", this.#options.env), ...(password === undefined ? {} : { OPENCODE_SERVER_PASSWORD: password }) },
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
       // Own process group so shutting the server down also reaps commands it spawned.
@@ -716,9 +718,15 @@ export class OpenCodeAdapter implements BackendAdapter {
     if (error === undefined) return false;
     session.providerErrorTurn = session.turnId;
     const kind = classifyProviderError(error.message, error.statusCode);
+    const incompatible = /cannot preserve this message field across protocols/i.test(error.message);
     this.#emit(sessionId, "error", {
-      code: kind === "rate_limit" ? "OPENCODE_RATE_LIMITED" : kind === "auth" ? "OPENCODE_AUTH_FAILED" : kind === "quota" ? "OPENCODE_QUOTA_EXCEEDED" : "OPENCODE_PROVIDER_ERROR",
-      message: scanChildOutput(error.message),
+      code: incompatible ? "OPENCODE_PROTOCOL_INCOMPATIBLE"
+        : kind === "rate_limit" ? "OPENCODE_RATE_LIMITED"
+        : kind === "auth" ? "OPENCODE_AUTH_FAILED"
+        : kind === "quota" ? "OPENCODE_QUOTA_EXCEEDED" : "OPENCODE_PROVIDER_ERROR",
+      message: scanChildOutput(incompatible
+        ? `OpenCode and the provider for ${session.model ?? "this model"} cannot exchange tool history. Try another model or provider. ${error.message}`
+        : error.message),
       fatal: false,
       details: {
         ...(session.model === undefined ? {} : { model: session.model }),

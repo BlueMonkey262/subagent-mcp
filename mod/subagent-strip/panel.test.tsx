@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 
-import { snapshotOf, transitions } from './hooks/notes'
+import { snapshotOf, transitions, checkpoint, previousPoll } from './hooks/notes'
 import { MISSING_TOOL } from './hooks/register'
 import { activityOf, splitDiff } from './hooks/panel'
 import { readDisabled, writeDisabled } from './hooks/policy'
@@ -35,7 +35,8 @@ const server = (on: Parameters<Parameters<typeof test>[1]>[1], agents: Record<st
   const calls: { tool: string; args: Record<string, unknown> }[] = []
   on('mcp.call', (_, e) => {
     calls.push({ tool: e.tool, args: e.args })
-    const body = e.tool === 'list_agents' ? { agents } : e.tool === 'list_models' ? { models_file: '/project/.subagents/models.yaml' } : {}
+    const body = e.tool === 'get_dashboard' && update === UPDATE ? { agents, latest: UPDATE.latest }
+      : e.tool === 'list_agents' ? { agents } : e.tool === 'list_models' ? { models_file: '/project/.subagents/models.yaml' } : {}
     return { value: { content: [{ type: 'text', text: JSON.stringify(body) }], structuredContent: body } }
   })
   on('command.register', () => ({ value: { command: 'subagent-mcp' } }))
@@ -579,4 +580,22 @@ test('a backend the environment also disables is not reported as enabled when it
   expect(file).toContain('disabledBackends: []')
   expect(await ui.find({ type: 'Text', text: / off \(env\)/ })).toBeTruthy()
   await ui.unmount()
+})
+
+test('resume reconciles a missing interval once without showing unrelated historical results', () => {
+  const before = snapshotOf([
+    { agent_id: 'a', state: 'running', turn: 1, command: 'private command' },
+    { agent_id: 'b', state: 'completed', turn: 1 },
+  ], [], 1000)
+  const text = JSON.stringify({ project: '/work', checkpoint: checkpoint(before) })
+  expect(text.includes('private command')).toBe(false)
+  expect(previousPoll(text, '/other')).toBe(undefined)
+  const after = snapshotOf([
+    { agent_id: 'a', state: 'completed', turn: 1 },
+    { agent_id: 'b', state: 'completed', turn: 2 },
+    { agent_id: 'c', state: 'completed', updated_at: new Date(1500).toISOString() },
+    { agent_id: 'old', state: 'completed', updated_at: new Date(500).toISOString() },
+  ], [], 2000)
+  expect(transitions(previousPoll(text, '/work'), after)).toEqual(['a finished', 'b finished', 'c finished'])
+  expect(transitions(after, after)).toEqual([])
 })

@@ -1,3 +1,6 @@
+import { randomUUID } from "node:crypto";
+import { initialPrompt } from "../../prompt-policy.js";
+import { backendEnvironment } from "../environment.js";
 import { spawn as nodeSpawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -159,7 +162,7 @@ export class CodexAdapter implements BackendAdapter {
     this.#launches.delete(session);
     this.#emit(session, "thread.started", { threadId });
     this.#reportReviewer(session, threadStart.approvalsReviewer);
-    await this.#startTurn(session, request.prompt, request.timeoutMs, request.reasoningEffort, turnPolicies(policies, request.cwd));
+    await this.#startTurn(session, initialPrompt(request), request.timeoutMs, request.reasoningEffort, turnPolicies(policies, request.cwd));
     return { agentId: threadId, turnId: requireString(session.currentTurn.id, "turn id"), backend: this.backend };
   }
 
@@ -367,7 +370,7 @@ export class CodexAdapter implements BackendAdapter {
   #launch(request: Pick<SpawnRequest, "cwd" | "model"> & { readonly env?: SpawnRequest["env"] }, expectedThreadId?: string): CodexSession {
     const child = this.#spawnProcess(this.#options.executable, [...this.#options.executableArgs], {
       cwd: request.cwd,
-      env: { ...process.env, ...this.#options.env, ...request.env },
+      env: backendEnvironment("codex", this.#options.env, request.env),
       shell: false,
       windowsHide: true,
       // Own process group so stop and timeout can reap shells Codex spawned.
@@ -516,8 +519,10 @@ export class CodexAdapter implements BackendAdapter {
     }
     if (!session.threadId) return;
     const itemId = requireString(params.itemId, "approval request itemId");
-    const requestId = String(wireId);
-    if (session.pendingApprovals.has(requestId)) return;
+    // JSON-RPC IDs are local to one app-server. Never expose them as project-wide
+    // approval handles, including across restarts of the same thread.
+    if ([...session.pendingApprovals.values()].some(pending => pending.wireId === wireId)) return;
+    const requestId = randomUUID();
     const relatedItem = session.startedItems.get(itemId);
     const toolName = method.includes("fileChange") || method === "applyPatchApproval" ? "fileChange" : "commandExecution";
     const command = typeof params.command === "string" ? params.command : extractCommandFromItem(relatedItem);

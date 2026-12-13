@@ -9,7 +9,7 @@ test("the catalog names every tool once, with an object JSON Schema each", () =>
   for (const name of ["spawn_agent", "get_dashboard", "get_agent_diff", "start_ensemble", "restart_host"]) assert.ok(names.includes(name), name);
   for (const tool of catalogJson()) assert.equal(tool.inputSchema["type"], "object", tool.name);
   assert.deepEqual(catalogJson().filter((tool) => tool.local === true).map((tool) => tool.name), ["restart_host"]);
-  assert.deepEqual(catalogJson().filter((tool) => tool.format === "compact").map((tool) => tool.name), ["start_ensemble", "get_ensemble", "cancel_ensemble"]);
+  assert.deepEqual(catalogJson().filter((tool) => tool.format === "compact").map((tool) => tool.name), ["get_agent_result", "start_ensemble", "get_ensemble", "cancel_ensemble"]);
 });
 
 test("validateToolInput parses known tools, drops unknown keys, and passes other methods through", () => {

@@ -1,3 +1,4 @@
+import { setupDigest } from "../src/execution.js";
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { access, mkdtemp, readFile, writeFile } from 'node:fs/promises';
@@ -97,7 +98,7 @@ test('managed worktrees retain branches and refuse dirty cleanup', async () => {
   assert.equal((await exec('git', ['branch','--list',failed.branch], { cwd: repository })).stdout.trim(), '');
 });
 
-test('spawn rechecks model policy after worktree setup and cleans up on refusal', async () => {
+test('spawn rechecks model policy after worktree setup and cleans up on refusal', async (t) => {
   const repository = await mkdtemp(join(tmpdir(), 'worktree-policy-'));
   await exec('git', ['init', repository]);
   await exec('git', ['-c','user.name=Test','-c','user.email=test@example.com','commit','--allow-empty','-m','initial'], { cwd: repository });
@@ -115,6 +116,17 @@ test('spawn rechecks model policy after worktree setup and cleans up on refusal'
   }], { claude: [{ name: 'fake' }], codex: [], opencode: [], cursor: [], copilot: [], vibe: [], antigravity: [] }, limits);
   const supervisor = new Supervisor({ registry, adapters: new AdapterRegistry([adapter]), cwd: repository });
 
+  const commands = [`touch ${started}; while [ ! -f ${release} ]; do sleep 0.01; done`];
+  await assert.rejects(supervisor.spawnAgent({ ...spawn, isolation: 'worktree' }), /operator review/);
+  await assert.rejects(access(started));
+  const old = process.env.SUBAGENT_MCP_TRUSTED_SETUP;
+  t.after(() => { if (old === undefined) delete process.env.SUBAGENT_MCP_TRUSTED_SETUP; else process.env.SUBAGENT_MCP_TRUSTED_SETUP = old; });
+  const git = async (ref: string) => (await exec('git', ['rev-parse', ref], { cwd: repository })).stdout.trim();
+  const root = (await exec('git', ['rev-parse','--path-format=absolute','--git-common-dir'], { cwd: repository })).stdout.trim();
+  const base = await git('HEAD');
+  process.env.SUBAGENT_MCP_TRUSTED_SETUP = setupDigest(root, base, ["different"]);
+  await assert.rejects(supervisor.spawnAgent({ ...spawn, isolation: 'worktree' }), /operator review/);
+  process.env.SUBAGENT_MCP_TRUSTED_SETUP = "other, " + setupDigest(root, base, commands);
   const spawning = supervisor.spawnAgent({ ...spawn, isolation: 'worktree' })
     .then(() => undefined, (error: unknown) => error);
   const deadline = Date.now() + 2_000;
@@ -193,4 +205,77 @@ test('journal replay repairs crash tails and recovers completion before snapshot
   await restored.recoverResults();
   assert.equal((restored.getAgentResult(id) as Record<string, unknown>).result, 'recovered');
   assert.ok((await readFile(path + '.results.jsonl', 'utf8')).endsWith('\n'));
+});
+
+test('parallel and scheduled spawns reserve explicit names before yielding', async () => {
+  const { supervisor, adapter } = fixture();
+  const launch = () => supervisor.spawnAgent({ ...spawn, name: 'Same' });
+  const outcomes = await Promise.allSettled([launch(), launch()]);
+  assert.equal(outcomes.filter(x => x.status === 'fulfilled').length, 1);
+  assert.equal(adapter.spawnRequests.length, 1);
+  const later = await supervisor.spawnAgent({ ...spawn, name: 'Later', delay_seconds: 60 });
+  await assert.rejects(supervisor.spawnAgent({ ...spawn, name: 'Later' }), /already in use/);
+  await supervisor.stopAgents([String(later.agent_id)]);
+  await supervisor.spawnAgent({ ...spawn, name: 'Later' });
+});
+
+test('simultaneous resumes acquire only one slot and launch only one turn', async () => {
+  const { supervisor, adapter } = fixture();
+  const agent = String((await supervisor.spawnAgent(spawn)).agent_id);
+  await supervisor.stopAgent(agent);
+  const send = () => supervisor.sendMessage({ agent, prompt: 'continue', run_in_background: true });
+  const outcomes = await Promise.allSettled([send(), send()]);
+  assert.equal(outcomes.filter(x => x.status === 'fulfilled').length, 1);
+  assert.equal(adapter.resumeRequests.length, 1);
+  await supervisor.stopAgent(agent);
+});
+
+test('a refused backend resume preserves the last accepted turn', async () => {
+  const { supervisor, adapter } = fixture();
+  const agent = String((await supervisor.spawnAgent({ ...spawn, result_schema: { type: 'object' } })).agent_id);
+  adapter.emit(agent, 'turn.completed', { turnId: 'first', status: 'completed', finalText: '{"ok":true}', usage: { costUsd: 2 } });
+  await supervisor.waitForAgents([agent]);
+  const before = supervisor.getAgentResult(agent);
+  adapter.resume = async () => { throw new Error('refused'); };
+  await assert.rejects(supervisor.sendMessage({ agent, prompt: 'again' }), /refused/);
+  assert.deepEqual(supervisor.getAgentResult(agent), before);
+});
+
+test('structured payloads appear once by default and raw history remains available', async () => {
+  const { supervisor, adapter } = fixture();
+  const id = String((await supervisor.spawnAgent({ ...spawn, result_schema: { type: 'object' } })).agent_id);
+  const blob = 'z'.repeat(10_000);
+  const finalText = JSON.stringify({ blob });
+  adapter.emit(id, 'turn.completed', { turnId: 'first', status: 'completed', finalText });
+  await supervisor.waitForAgents([id]);
+  const wire = JSON.stringify(supervisor.getAgentResult(id));
+  assert.equal(wire.split(blob).length, 2);
+  assert.ok(wire.length < 12_000);
+  const raw = supervisor.getAgentResult(id, 1, 0, 25, { raw: true, fullHistory: true }) as any;
+  assert.equal(raw.backend, "claude");
+  assert.equal(raw.model, "fake");
+  assert.equal(raw.result, finalText);
+  assert.equal(raw.turns[0].result, finalText);
+});
+
+test('private snapshot reader accepts queued and settled ensemble members and validates their Git references', async () => {
+  const { readSnapshot } = await import('../src/host.js');
+  const { supervisor, adapter } = fixture();
+  const path = join(await mkdtemp(join(tmpdir(), 'ensemble-state-')), 'sessions.json');
+  supervisor.enablePersistence(path);
+  const id = String((await supervisor.spawnAgent(spawn)).agent_id);
+  const ensemble = { id: 'ens-0123abcd', role: 'followup' };
+  const worktree_snapshot = { base: 'a'.repeat(40), commit: 'b'.repeat(40), dirty: true };
+  const task = await supervisor.spawnAgent({ ...spawn, depends_on: [id], isolation: 'worktree', ensemble, worktree_snapshot });
+  await supervisor.flushSnapshot();
+  const queued = await readSnapshot(path);
+  assert.deepEqual(queued.pending[0]?.input.ensemble, ensemble);
+  assert.deepEqual(queued.pending[0]?.input.worktree_snapshot, worktree_snapshot);
+  await supervisor.stopAgents([String(task.task_id)]);
+  await adapter.interrupt(id);
+  await supervisor.waitForAgents([id]);
+  await supervisor.flushSnapshot();
+  assert.equal((await readSnapshot(path)).pending[0]?.state, 'interrupted');
+  await writeFile(path, (await readFile(path, 'utf8')).replace(worktree_snapshot.commit, 'invalid'));
+  await assert.rejects(readSnapshot(path));
 });

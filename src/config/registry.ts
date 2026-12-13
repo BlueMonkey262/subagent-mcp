@@ -32,6 +32,7 @@ import {
 type UnknownRecord = Record<string, unknown>;
 
 export interface RegistryLoadOptions {
+  readonly fallbackAgentsDirectory?: string;
   readonly agentsDirectory: string;
   readonly modelsFile: string;
 }
@@ -248,7 +249,7 @@ export async function loadConfigRegistry(options: RegistryLoadOptions): Promise<
 
 export async function loadConfigRegistryWithStatus(options: RegistryLoadOverrides): Promise<RegistryLoadStatus> {
   const [agents, models] = await Promise.all([
-    loadAgentConfigs(options.agentsDirectory),
+    loadAgentConfigs(options.agentsDirectory, options.fallbackAgentsDirectory),
     loadModelsFileMaybe(options.modelsFile, options.allowMissingModels === true),
   ]);
   // With no models.yaml there is no roster to add endpoint models to either.
@@ -276,11 +277,12 @@ function isErrno(error: unknown, code: string): boolean {
 const AGENT_CONFIG_SUFFIX = ".md";
 const AGENT_EXAMPLE_SUFFIX = ".md.example";
 
-export async function loadAgentConfigs(directory: string): Promise<readonly AgentConfig[]> {
+export async function loadAgentConfigs(directory: string, fallback?: string): Promise<readonly AgentConfig[]> {
   let entries;
   try {
     entries = await readdir(directory, { withFileTypes: true });
   } catch (error) {
+    if (fallback && isErrno(error, "ENOENT")) return loadAgentConfigs(fallback);
     throw new ConfigurationError(`Unable to read agent config directory ${directory}`, {
       cause: error instanceof Error ? error.message : String(error),
     });
@@ -292,7 +294,13 @@ export async function loadAgentConfigs(directory: string): Promise<readonly Agen
     .map((entry) => resolve(directory, entry.name))
     .sort();
   const configs = pick(AGENT_CONFIG_SUFFIX);
-  return Promise.all((configs.length > 0 ? configs : pick(AGENT_EXAMPLE_SUFFIX)).map(loadAgentConfig));
+  const selected = configs.length > 0 ? configs : pick(AGENT_EXAMPLE_SUFFIX);
+  // A memory directory or a roster alone is not a project agent set. Never mix scopes
+  // or fall through when a project's own definitions are present but invalid.
+  if (!selected.length && fallback && !entries.some(entry => entry.name.endsWith(AGENT_CONFIG_SUFFIX))) {
+    return loadAgentConfigs(fallback);
+  }
+  return Promise.all(selected.map(loadAgentConfig));
 }
 
 export async function loadAgentConfig(path: string): Promise<AgentConfig> {

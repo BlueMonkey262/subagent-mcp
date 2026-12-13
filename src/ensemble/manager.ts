@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { readPrivateFile } from "../storage/private.js";
 import type { ValidateFunction } from "ajv";
 import { z } from "zod";
 
@@ -9,6 +10,7 @@ import type { Backend } from "../core/types.js";
 import { snapshotWorkingTree, validator, type WorkingTreeSnapshot } from "../execution.js";
 import type { AgentOutcome, SpawnAgentInput, Supervisor } from "../supervisor.js";
 import { EMPTY_PROFILES, type CapabilityProfiles } from "../routing/capability-profile.js";
+import type { SharedAdmission } from "../generation-state.js";
 import type { RoutingHistory } from "../routing/history.js";
 import { selectModels, type Candidate, type CandidateSource, type SelectionPick, type SelectionReport } from "../routing/model-selector.js";
 import { AGGREGATORS, aggregate } from "./aggregators.js";
@@ -63,6 +65,7 @@ export interface EnsembleManagerOptions {
   readonly launchWaitMs?: number;
   /** Measured outcomes for model selection; members' outcomes are recorded here. */
   readonly history?: RoutingHistory;
+  readonly admission?: SharedAdmission;
   /** Overrides the Supervisor-backed candidate source (tests). */
   readonly candidateSource?: () => Promise<CandidateSource>;
 }
@@ -107,6 +110,7 @@ export class EnsembleManager {
   readonly #onSettled: ((event: Readonly<Record<string, unknown>>) => boolean | Promise<boolean>) | undefined;
   readonly #launchWaitMs: number;
   readonly #history: RoutingHistory | undefined;
+  readonly #admission: SharedAdmission | undefined;
   readonly #candidateSource: () => Promise<CandidateSource>;
   readonly #records = new Map<string, EnsembleRecord>();
   readonly #live = new Map<string, LiveState>();
@@ -129,6 +133,7 @@ export class EnsembleManager {
     this.#onSettled = options.onSettled;
     this.#launchWaitMs = options.launchWaitMs ?? 3_000;
     this.#history = options.history;
+    this.#admission = options.admission;
     this.#candidateSource = options.candidateSource ?? (() => supervisorCandidateSource(this.#supervisor));
     this.#unsubscribe = this.#supervisor.onChange(() => this.#refreshAll());
     // Live usage too, so a budget is enforced while members (or the synthesizer) are still running.
@@ -146,6 +151,15 @@ export class EnsembleManager {
     return [...this.#records.values()].some((record) => !FINAL_STATUSES.has(record.status));
   }
 
+  hasPendingNotification(): boolean {
+    return [...this.#records.values()].some(record => FINAL_STATUSES.has(record.status) &&
+      ((record.notification.required && record.notification.state === "pending") || record.late_update?.state === "pending"));
+  }
+
+  async flush(): Promise<void> {
+    await Promise.all(this.#writes.values());
+  }
+
   // ------------------------------------------------------------------ tools
 
   async start(raw: unknown, codexThread?: string): Promise<Readonly<Record<string, unknown>>> {
@@ -159,9 +173,11 @@ export class EnsembleManager {
     if (input["allow_duplicate"] !== true && input["dry_run"] !== true) {
       const running = [...this.#records.values()].find((record) => record.fingerprint === print && !FINAL_STATUSES.has(record.status));
       if (running !== undefined) return { ...this.#statusView(running), deduplicated: true };
+      const owned = this.#admission?.state.activeEnsemble(print);
+      if (owned) return this.#duplicateReceipt(owned);
     }
     const { spec, report } = await this.#resolveSelections(requested, files.routing);
-    const id = `ens-${randomUUID().slice(0, 8)}`;
+    const id = `ens-${randomUUID()}`;
     const preview = spec.agents.map((member) => this.#spawnInput(spec, member, id, undefined));
     // Validate every member (and the synthesizer) before launching any, so a bad entry never leaves a partial ensemble.
     for (const [index, spawn] of preview.entries()) this.#preflight(spawn, `agents[${index}] (${spec.agents[index]!.role})`);
@@ -212,10 +228,18 @@ export class EnsembleManager {
       notification: { required: spec.run_in_background, state: spec.run_in_background ? "pending" : "not_required" },
       warnings,
     };
+    const duplicate = this.#admission?.state.claimEnsemble(this.#admission.worker, id, print, spec.name, input["allow_duplicate"] === true);
+    if (duplicate) return this.#duplicateReceipt(duplicate);
     const live = this.#liveFor(record);
     live.blockingCaller = !spec.run_in_background;
     this.#records.set(id, record);
-    await this.#persist(record);
+    try { await this.#persist(record); }
+    catch (error) {
+      this.#admission?.state.releaseEnsemble(this.#admission.worker, id);
+      this.#records.delete(id);
+      this.#live.delete(id);
+      throw error;
+    }
     this.#armDeadline(record);
     live.launching = this.#launch(record, inputs);
     if (spec.run_in_background) {
@@ -233,6 +257,12 @@ export class EnsembleManager {
     record.notification = { required: true, state: "pending" };
     await this.#persist(record);
     return this.#statusView(record);
+  }
+
+  #duplicateReceipt(owner: { id: string; name: string }): Readonly<Record<string, unknown>> {
+    const record = this.#records.get(owner.id);
+    return record ? { ...this.#statusView(record), deduplicated: true }
+      : { ensemble_id: owner.id, name: owner.name, status: "running", deduplicated: true };
   }
 
   async get(raw: unknown): Promise<Readonly<Record<string, unknown>>> {
@@ -360,7 +390,7 @@ export class EnsembleManager {
     for (const file of files) {
       let record: EnsembleRecord;
       try {
-        record = JSON.parse(await readFile(join(this.#directory, file), "utf8")) as EnsembleRecord;
+        record = JSON.parse(await readPrivateFile(join(this.#directory, file))) as EnsembleRecord;
         const problem = recordProblem(record);
         if (problem !== undefined) { this.#restoreWarnings.push(`${file}: ${problem}; not restored`); continue; }
       } catch (error) {
@@ -376,6 +406,9 @@ export class EnsembleManager {
   async #reconcile(record: EnsembleRecord): Promise<void> {
     this.#records.set(record.id, record);
     if (FINAL_STATUSES.has(record.status) && record.members.every((member) => this.#terminal(member))) return;
+    if (!FINAL_STATUSES.has(record.status)) {
+      this.#admission?.state.claimEnsemble(this.#admission.worker, record.id, record.fingerprint, record.name, true);
+    }
     const known = this.#supervisor.ensembleAgents(record.id);
     for (const member of record.members) {
       if (member.agent_id !== undefined) {
@@ -854,6 +887,7 @@ export class EnsembleManager {
   async #completeFinal(record: EnsembleRecord, status: EnsembleStatus, reason: string): Promise<void> {
     if (FINAL_STATUSES.has(record.status)) return;
     record.status = status;
+    this.#admission?.state.releaseEnsemble(this.#admission.worker, record.id);
     record.reason = reason;
     delete record.pending_final;
     record.finished_at = new Date().toISOString();
@@ -1135,9 +1169,17 @@ export class EnsembleManager {
     }, maxChars);
   }
 
+  listRecords() {
+    return [...this.#records.values()].map(record => ({
+      ensemble_id: record.id, name: record.name, status: record.status, created_at: record.created_at,
+      members: record.members.length, valid: record.members.filter(member => member.valid === true).length,
+      ...(record.notification.state === "pending" && FINAL_STATUSES.has(record.status) ? { undelivered: true } : {}),
+    }));
+  }
+
   async #list(input: GetEnsembleInput): Promise<Readonly<Record<string, unknown>>> {
-    const records = [...this.#records.values()]
-      .filter((record) => input.status === undefined || input.status.includes(record.status))
+    const records = this.listRecords()
+      .filter(record => input.status === undefined || input.status.includes(record.status))
       .sort((a, b) => b.created_at.localeCompare(a.created_at))
       .slice(0, input.limit ?? 20);
     let profiles: readonly Readonly<Record<string, unknown>>[] = [];
@@ -1149,11 +1191,7 @@ export class EnsembleManager {
       routed = files.routing.size;
     } catch (error) { profileError = error instanceof Error ? error.message : String(error); }
     return fitToBudget({
-      ensembles: records.map((record) => ({
-        ensemble_id: record.id, name: record.name, status: record.status, created_at: record.created_at,
-        members: record.members.length, valid: record.members.filter((member) => member.valid === true).length,
-        ...(record.notification.state === "pending" && FINAL_STATUSES.has(record.status) ? { undelivered: true } : {}),
-      })),
+      ensembles: records,
       profiles,
       routing_profiles: routed,
       ...(profileError === undefined ? {} : { profile_error: profileError }),
@@ -1258,8 +1296,8 @@ export async function supervisorCandidateSource(supervisor: Supervisor): Promise
 }
 
 /** Why a persisted record cannot be restored by this build, or undefined when it can. */
-function recordProblem(record: EnsembleRecord): string | undefined {
-  if (record?.version !== 1 || typeof record.id !== "string" || !Array.isArray(record.members)) return "not an ensemble record";
+export function recordProblem(record: EnsembleRecord): string | undefined {
+  if (record?.version !== 1 || typeof record.id !== "string" || !/^ens-[a-zA-Z0-9_-]+$/.test(record.id) || !Array.isArray(record.members)) return "not an ensemble record";
   if (!ENSEMBLE_STATUSES.includes(record.status)) return `unknown status ${String(record.status)}`;
   const spec = record.spec;
   if (spec === undefined || !Array.isArray(spec.agents) || !ENSEMBLE_MODES.includes(spec.mode)) return "invalid spec";

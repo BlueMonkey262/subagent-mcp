@@ -211,3 +211,30 @@ Work.
     live.close();
   }
 });
+
+test("memory-only project follows installed agents until a project defines its own set", async () => {
+  const root = await mkdtemp(join(tmpdir(), "agent-fallback-"));
+  const agentsDirectory = join(root, "project", ".subagents");
+  const fallbackAgentsDirectory = join(root, "install");
+  const modelsFile = join(fallbackAgentsDirectory, "models.yaml");
+  await mkdir(fallbackAgentsDirectory);
+  await writeFile(modelsFile, "models:\n  claude: []\n  codex: [fake]\n  opencode: []\n  antigravity: []\n  cursor: []\n");
+  const config = (name: string) => `---\nname: ${name}\nbackend: codex\nmodel: fake\ndescription: fixture\n---\nTest\n`;
+  await writeFile(join(fallbackAgentsDirectory, "shared.md"), config("shared"));
+  const live = new LiveConfig({ agentsDirectory, fallbackAgentsDirectory, modelsFile });
+  await live.reload();
+  assert.equal(live.listAgents()[0]?.name, "shared");
+  await mkdir(join(agentsDirectory, "memory"), { recursive: true });
+  await live.reload();
+  assert.equal(live.listAgents()[0]?.name, "shared");
+  const pinned = new LiveConfig({ agentsDirectory, modelsFile });
+  await pinned.reload();
+  assert.equal(pinned.hasConfig(), false);
+  await writeFile(join(agentsDirectory, "local.md"), config("local"));
+  await live.reload();
+  assert.deepEqual(live.listAgents().map(agent => agent.name), ["local"]);
+  await writeFile(join(agentsDirectory, "local.md"), "invalid");
+  await live.reload();
+  assert.ok(live.configWarning());
+  assert.throws(() => live.resolveAgent({ agent: "shared" }));
+});

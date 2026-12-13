@@ -4,10 +4,10 @@ Shows the active subagent-mcp agents in the status line under the prompt, one co
 
     Harness - model - Agent type - Mathematician   12s · 7.3k new · 11.3k cached · 210 out
 
-- `hooks/register.tsx` polls the subagent-mcp server's `list_agents` every 2 seconds and writes the live
+- `hooks/register.tsx` polls the subagent-mcp server's `get_dashboard` every 2 seconds and writes the live
   agents to `live/<session_id>.json` in this folder. It draws nothing itself.
 - `../subagent-statusline.py` (the `statusLine` command in `~/.claude/settings.json`, refreshed every second)
-  reads that file and prints the rows, keeping only agents whose spawn directory matches the session's
+  reads that file and prints the rows, keeping only agents whose owning project matches the session's
   project, and ignoring the file if it is more than 10 seconds old.
 - Tokens are the agent's `cumulative_usage` from `list_agents`: finished turns plus the turn in
   progress. Input is split into `new` (processed fresh, cache writes included) and `cached` (cache
@@ -15,13 +15,15 @@ Shows the active subagent-mcp agents in the status line under the prompt, one co
   single `in`, as do turns recorded before the split existed. Claude, Codex and OpenCode 2.x update
   mid-turn; Cursor and Antigravity update when a turn ends.
 - Colors: Codex purple, OpenCode cyan, Claude orange; approvals in blue.
-- If `<project>/.subagents/memory/update.json` reports an available release, one dim update row is printed after the agent rows.
+- If `<state>/update.json` reports an available release, one dim update row is printed after the agent rows.
 - Dormant when no subagent-mcp server answers three polls in a row; it then probes once a minute.
 - The poller reads `get_dashboard` (one call, and only a revision while nothing changed), falling back to
   `list_agents` on a server that predates it (and tries `get_dashboard` again every 5 minutes, since a `/mcp`
   reconnect can bring a newer server).
 - Toasts (the `toasts` option, on by default): an agent finished or failed, an agent needs approval, an
-  ensemble completed. Ensemble members are reported once, with their ensemble. These matter most in the
+  ensemble completed. The session file keeps a checkpoint of IDs, turns and states so the same
+  session can catch up on completions still visible on the dashboard after a disconnect.
+  Ensemble members are reported once, with their ensemble. These matter most in the
   desktop app, which gets no channel events (SETUP.md step 4b).
 
 The `subagent-mcp` launcher loads this mod automatically (`CLAUDE_CODE_PLUGIN_DIRS`). The status line

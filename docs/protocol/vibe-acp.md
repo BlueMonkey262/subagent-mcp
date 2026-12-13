@@ -37,6 +37,9 @@ the spawn instead of silently running Vibe's default. `thinking` is also written
 
 ## Approvals
 
+The coordinator handles session grants locally and sends one-time approvals to the adapter.
+The table below also covers callers that invoke the adapter directly.
+
 Vibe sends a `tool_call` update (title, `kind`, `rawInput`, absolute `locations`,
 `_meta.tool_name`) and then `session/request_permission {toolCall: {toolCallId}, options}`. The
 adapter emits `approval.requested` with:

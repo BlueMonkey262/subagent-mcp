@@ -1,5 +1,6 @@
 import { AppendOnlyJsonlStore } from "../storage/jsonl.js";
 import type { Backend } from "../core/types.js";
+import type { GenerationState } from "../generation-state.js";
 
 /** One settled ensemble member, as measured. Unknown cost or tokens stay null, never zero. */
 export interface OutcomeRecord {
@@ -38,25 +39,30 @@ export class RoutingHistory {
   readonly #byModel = new Map<string, OutcomeRecord[]>();
   readonly #store: AppendOnlyJsonlStore<OutcomeRecord> | undefined;
 
-  constructor(path?: string) {
+  constructor(path?: string, private readonly shared?: GenerationState) {
     this.#store = path === undefined ? undefined : new AppendOnlyJsonlStore<OutcomeRecord>(path);
   }
 
   async load(): Promise<void> {
-    if (this.#store === undefined) return;
+    if (this.#store === undefined || this.shared?.historyImported()) return;
     await this.#store.repairTail();
-    for (const { value } of await this.#store.readAll()) {
-      if (typeof value?.backend === "string" && typeof value.model === "string") this.#remember(value);
-    }
+    const outcomes = (await this.#store.readAll()).map(entry => entry.value)
+      .filter(value => typeof value?.backend === "string" && typeof value.model === "string");
+    if (this.shared) this.shared.importHistory(outcomes);
+    else for (const outcome of outcomes) this.#remember(outcome);
   }
 
   async record(outcome: OutcomeRecord): Promise<void> {
-    this.#remember(outcome);
-    await this.#store?.append(outcome);
+    if (this.shared) {
+      this.shared.recordOutcome(outcome);
+    } else {
+      this.#remember(outcome);
+      await this.#store?.append(outcome);
+    }
   }
 
   stats(backend: Backend, model: string, category?: string): ModelStats {
-    const all = (this.#byModel.get(`${backend}/${model}`) ?? []).filter((entry) => COUNTED_STATES.has(entry.state));
+    const all = (this.shared?.modelOutcomes(backend, model, KEEP_PER_MODEL) ?? this.#byModel.get(`${backend}/${model}`) ?? []).filter((entry) => COUNTED_STATES.has(entry.state));
     const scoped = category === undefined ? [] : all.filter((entry) => entry.category === category);
     const entries = scoped.length > 0 ? scoped : all;
     const valid = entries.filter((entry) => entry.valid).length;
@@ -72,10 +78,10 @@ export class RoutingHistory {
 
   /** Total counted trials across models, for exploration bonuses. */
   totalTrials(category?: string): number {
+    const counted = (entry: OutcomeRecord) => COUNTED_STATES.has(entry.state) && (category === undefined || entry.category === category);
+    if (this.shared) return this.shared.recentOutcomes(KEEP_PER_MODEL).filter(counted).length;
     let total = 0;
-    for (const entries of this.#byModel.values()) {
-      total += entries.filter((entry) => COUNTED_STATES.has(entry.state) && (category === undefined || entry.category === category)).length;
-    }
+    for (const entries of this.#byModel.values()) total += entries.filter(counted).length;
     return total;
   }
 

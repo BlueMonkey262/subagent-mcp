@@ -92,21 +92,43 @@ try:
 except Exception:
     pass
 
+def project_state(directory):
+    root = os.environ.get("XDG_STATE_HOME", "")
+    if not os.path.isabs(root):
+        root = os.path.expanduser("~/.local/state")
+    key = hashlib.sha256(os.path.realpath(directory).encode()).hexdigest()[:32]
+    return os.path.join(root, "subagent-mcp", "projects", key)
+
+# New workers identify the owning project even for agents in linked worktrees.
+# Only older workers need a snapshot lookup. A rolling host can have multiple snapshots.
+states = {project_state(d) for d in here}
+keys = {os.path.basename(d) for d in states}
 saved = {}
-for d in here:
-    try:
-        path = os.path.join(d, ".subagents", "memory", "sessions.json")
-        saved.update({x["id"]: x for x in json.load(open(path))["agents"]})
-    except Exception:
-        pass
-configs = {i: x.get("agentConfig", "") for i, x in saved.items()}
-def in_project(agent_id):
-    """An agent belongs here if it runs in this project, or in a managed worktree made from it."""
-    rec = saved.get(agent_id, {})
+if any("project_key" not in a for a in agents):
+    for directory in states:
+        paths = [directory]
+        try:
+            with open(os.path.join(directory, "generations.json")) as f:
+                for lane in json.load(f)["lanes"]:
+                    if re.fullmatch(r"[0-9a-f]{16}", lane["id"]):
+                        paths.append(os.path.join(directory, "lanes", lane["id"]))
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        for path in paths:
+            try:
+                with open(os.path.join(path, "sessions.json")) as f:
+                    saved.update({x["id"]: x for x in json.load(f)["agents"]})
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+
+def in_project(agent):
+    if "project_key" in agent:
+        return agent["project_key"] in keys
+    rec = saved.get(agent["agent_id"], {})
     repo = ((rec.get("meta") or {}).get("worktree") or {}).get("repository")
     return rec.get("cwd") in here or (repo is not None and repo in here)
 
-agents = [a for a in agents if in_project(a["agent_id"])]
+agents = [a for a in agents if in_project(a)]
 
 # the server assigns each agent its name; hash only as a fallback for older servers
 fallback = assign_names([a for a in agents if not a.get("name")])
@@ -117,7 +139,7 @@ agents.sort(key=lambda a: (a.get("created_at", ""), a["agent_id"]))
 
 for a in agents:
     backend = a.get("backend", "")
-    config = configs.get(a["agent_id"], "").removeprefix(backend + "-").replace("-", " ").title()
+    config = (a.get("agent_config") or saved.get(a["agent_id"], {}).get("agentConfig", "")).removeprefix(backend + "-").replace("-", " ").title()
     parts = [f"{HARNESS_COLORS.get(backend, '')}{backend.title()}{RESET}", a.get("model", "")]
     if config:
         parts.append(config)
@@ -149,7 +171,7 @@ if os.environ.get("SUBAGENT_MCP_UPDATE_CHECK", "").strip().lower() not in ("0", 
     running = _running_version()
     for d in here:
         try:
-            data = json.load(open(os.path.join(d, ".subagents", "memory", "update.json")))
+            data = json.load(open(os.path.join(project_state(d), "update.json")))
             current, latest = _ver(data.get("current")), _ver(data.get("latest"))
             if current is None or latest is None or latest <= current:
                 continue  # `available` is derived from the versions, not trusted

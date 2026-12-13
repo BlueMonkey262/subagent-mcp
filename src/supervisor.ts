@@ -1,9 +1,15 @@
-import { randomUUID } from "node:crypto";
+import { projectKey } from "./storage/private.js";
+import { isDeepStrictEqual } from "node:util";
+import { contextTools, withContextTools } from "./context-tools.js";
+import { dependencyContext } from "./dependencies.js";
+import { createHash, randomUUID } from "node:crypto";
 import { AppendOnlyJsonlStore } from './storage/jsonl.js';
 import { applySnapshot, capabilities, diffWorktree, discardWorktree, setupWorktree, intersectPermission, createWorktree, removeWorktree, restrictPermission, validator, type WorkingTreeSnapshot, type Worktree } from './execution.js';
 import type { PermissionConfig } from './config/schema.js';
 
 interface ExecutionMeta {
+  contextHints?: string;
+  ancestors?: string[];
   turn: number;
   codexThread?: string;
   cleaned?: boolean;
@@ -15,6 +21,8 @@ interface ExecutionMeta {
   checkpointAt?: string;
   worktree?: Worktree;
   permission?: PermissionConfig;
+  /** Effective spawn policy, retained through a cold resume. */
+  permissionCeiling?: PermissionConfig;
   schema?: Record<string, unknown>;
   structured?: unknown;
   validation_errors?: unknown;
@@ -51,8 +59,8 @@ interface AgentDefinitionMetadata {
 export interface EnsembleMembership { readonly id: string; readonly role: string }
 type Row = Readonly<Record<string, unknown>>;
 /** Position of a listed row. An agent started from a queued task keeps that task's position, so the task turning into an agent never moves it between pages. */
-const listKey = (r: Row) => ({ at: String(r.queued_at ?? r.created_at), id: String(r.queued_from ?? r.agent_id) });
-const newestFirst = (a: Row, b: Row) => listKey(b).at.localeCompare(listKey(a).at) || listKey(b).id.localeCompare(listKey(a).id);
+export const listKey = (r: Row) => ({ at: String(r.queued_at ?? r.created_at), id: String(r.queued_from ?? r.agent_id) });
+export const newestFirst = (a: Row, b: Row) => listKey(b).at.localeCompare(listKey(a).at) || listKey(b).id.localeCompare(listKey(a).id);
 /**
  * What a running agent is doing, coarser than its event log: `tool` while a tool call is open,
  * `thinking` between calls (the model is generating), `approval` while it waits on one. Settled
@@ -67,10 +75,32 @@ export interface ListAgentsInput {
   states?: string[] | undefined; backend?: Backend | undefined; updated_since?: string | undefined;
   limit?: number | undefined; cursor?: string | undefined;
 }
+export function pageAgents(all: readonly Row[], input: ListAgentsInput) {
+  const records = all.filter(r =>
+    (!input.states || input.states.includes(r.state as string)) &&
+    (!input.backend || r.backend === input.backend) &&
+    (!input.updated_since || Date.parse(String(r.updated_at)) >= Date.parse(input.updated_since)));
+  let after: { created_at: string; agent_id: string } | undefined;
+  if (input.cursor) {
+    try { after = JSON.parse(Buffer.from(input.cursor, 'base64url').toString('utf8')); }
+    catch { throw new SupervisorError('Invalid cursor'); }
+    if (!after || typeof after.created_at !== 'string' || typeof after.agent_id !== 'string') throw new SupervisorError('Invalid cursor');
+  }
+  // newest first on an immutable key (created_at never changes, unlike updated_at), so pages never skip or repeat
+  const sorted = records.sort(newestFirst);
+  const filtered = after ? sorted.filter(r => { const k = listKey(r); return k.at < after!.created_at || (k.at === after!.created_at && k.id < after!.agent_id); }) : sorted;
+  const limit = Math.min(100, Math.max(1, input.limit ?? 25));
+  const page = filtered.slice(0, limit);
+  const last = page.at(-1);
+  return { agents: page,
+    next_cursor: filtered.length > limit && last ? Buffer.from(JSON.stringify({ created_at: listKey(last).at, agent_id: listKey(last).id })).toString('base64url') : null,
+  };
+}
+
 export type NotifyMode = 'always' | 'on_failure' | 'never';
 
 /** One prerequisite of a queued task: the pinned turn's result, or why it can never arrive. */
-interface DependencyCheck {
+export interface DependencyCheck {
   readonly agent: string;
   readonly turn: number;
   readonly result?: Row;
@@ -78,16 +108,18 @@ interface DependencyCheck {
 }
 
 interface PendingTask {
-  id: string; created_at: string; updated_at?: string; input: SpawnAgentInput; dependencies: { agent: string; turn: number }[];
+  id: string; created_at: string; updated_at?: string; input: SpawnAgentInput; dependencies: TaskDependency[];
   state: 'queued' | 'starting' | 'blocked' | 'interrupted' | 'completed'; result?: Record<string, unknown>;
   /** ISO time before which the task must not start, fixed when it was scheduled so it survives restart. */
   start_at?: string;
   /** Completion ping policy; defaults to always. */
   notify?: NotifyMode;
+  launch_claimed?: boolean;
 }
 
+export interface TaskDependency { agent: string; turn: number; lane?: string }
 
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 import { AdapterRegistry, type AdapterLiveness, type BackendAdapter } from "./adapters/adapter.js";
@@ -103,8 +135,8 @@ import { AGENT_NAMES } from "./agent-names.js";
 import type { AgentConfigSource } from "./config/registry.js";
 import type { Backend, Usage } from "./core/types.js";
 import { BACKENDS } from "./core/types.js";
-import type { ModelConcurrencyRule, ModelEntry, ResolvedAgentConfig } from "./config/schema.js";
-import { AgentCapacity, childDepthEnv, DEFAULT_SCHEDULED_GRACE_MS } from "./core/limits.js";
+import { DEFAULT_CLAUDE_PERMISSION_MODE, type ModelConcurrencyRule, type ModelEntry, type ResolvedAgentConfig } from "./config/schema.js";
+import { AgentCapacity, MAX_AGENT_DEPTH, DEFAULT_SCHEDULED_GRACE_MS } from "./core/limits.js";
 import { classifyProviderError, providerOf, type ProviderErrorClass } from "./core/providers.js";
 import { blockReason, describeBlock, envDisabledBackends, isRestrictive, matchesModelPattern, ModelBlockedError } from "./core/model-policy.js";
 import { ConfigInvalidError, ConfigurationError, SubagentError } from "./core/errors.js";
@@ -116,6 +148,7 @@ import { scanChildOutput } from "./safety/output.js";
 import { describeToolInput } from "./tool-describe.js";
 import { remainingAllowances, UsageLedger, usageByProvider } from "./usage.js";
 import { MAX_CONTENT_CHARS, truncateText } from "./truncate.js";
+import type { SharedAdmission } from "./generation-state.js";
 import { compareVersions, currentVersion, updateCheckDisabled } from "./update-check.js";
 
 /** Cap on one backend's live `providerInfo` query, so `list_models` never hangs on it. */
@@ -129,7 +162,18 @@ const MAX_UNDELIVERED_PINGS = 100;
 
 export type ToolAgentState = "starting" | "running" | "needs_approval" | "completed" | "interrupted" | "failed";
 
+// Keep the launch-time boundary in memory. Re-resolving only the parent would
+// let a config edit change the authority of an already-running backend.
+function delegationScope(config: ReturnType<AgentConfigSource["resolveAgent"]>): string {
+  const { reasoningEffort, ...scope } = config;
+  return createHash("sha256").update(JSON.stringify(scope)).digest("hex");
+}
+
 interface AgentRecord {
+  delegationScope?: string;
+  childToken?: string;
+  resuming?: { cancelled: boolean; launching: boolean; done: Promise<void> };
+  cleaning?: boolean;
   meta: ExecutionMeta;
   id: string;
   name: string;
@@ -153,7 +197,7 @@ interface AgentRecord {
   /** Adapter turn id for the turn in progress, when known. */
   currentTurnId?: string;
   pendingApprovalId?: string;
-  /** One queued send_message, delivered once the current turn reaches turn.completed. */
+  /** Combined follow-up prompt delivered once the current turn reaches turn.completed. */
   pendingMessage?: {
     readonly prompt: string;
     readonly codexThread?: string;
@@ -211,12 +255,16 @@ export interface AgentSnapshot {
 }
 
 export interface SpawnAgentInput {
+  /** Set only by the host after authenticating a nested call. */
+  readonly parentId?: string;
   /** Internal origin, set by the MCP proxy from Codex call metadata. */
   readonly codexThread?: string | undefined;
   readonly isolation?: 'none' | 'worktree' | undefined;
   readonly permission?: PermissionConfig | undefined;
   readonly result_schema?: Record<string, unknown> | undefined;
   readonly group_id?: string | undefined;
+  readonly dependency_max_chars?: number | undefined;
+  readonly dependency_fields?: readonly string[] | undefined;
   readonly depends_on?: readonly string[] | undefined;
   /** ISO datetime at which a queued spawn may start. Mutually exclusive with delay_seconds. */
   readonly start_at?: string | undefined;
@@ -261,6 +309,7 @@ export interface AgentOutcome {
 }
 
 export interface SendMessageInput {
+  readonly replace_queued?: boolean | undefined;
   readonly codexThread?: string | undefined;
   readonly agent: string;
   readonly prompt: string;
@@ -282,7 +331,15 @@ export interface SendMessageInput {
   readonly allow_agent_definition_change?: boolean | undefined;
 }
 
+export interface SharedSupervisorState {
+  readonly lane: string;
+  readonly admission: SharedAdmission;
+  bindDependency(agent: string): Promise<TaskDependency>;
+  checkDependency(dependency: TaskDependency): Promise<DependencyCheck>;
+}
+
 export interface SupervisorOptions {
+  readonly shared?: SharedSupervisorState;
   readonly registry: AgentConfigSource;
   readonly adapters: AdapterRegistry;
   readonly cwd: string;
@@ -373,11 +430,14 @@ export class Supervisor {
   readonly #registry: AgentConfigSource;
   readonly #adapters: AdapterRegistry;
   readonly #cwd: string;
+  readonly #projectKey: string;
   readonly #capacity: AgentCapacity;
+  readonly #shared: SharedSupervisorState | undefined;
   /** Per-provider cooldown and failure counts (models.yaml `providerLimits`); the slots live in `#capacity`. */
   readonly #providers = new Map<string, ProviderGate>();
   readonly #approvals: ApprovalCoordinator;
   readonly #agents = new Map<string, AgentRecord>();
+  readonly #reservedNames = new Set<string>();
   readonly #names = new Map<string, string>();
   readonly #events = new EventBuffer();
   readonly #onDetachedSettled: ((result: Readonly<Record<string, unknown>>) => void) | undefined;
@@ -397,7 +457,39 @@ export class Supervisor {
   #pending = new Map<string, PendingTask>();
   #taskTimers = new Map<string, NodeJS.Timeout>();
   #taskRuns = new Set<Promise<void>>();
+  #taskChecks = new Map<string, () => void>();
+  #schedulesPaused = false;
   #stopping = false;
+  #socketPath?: string;
+  readonly #launchTokens = new Set<string>();
+  readonly #pendingChildren = new Map<string, number>();
+
+  setHostSocket(path: string): void { this.#socketPath = path; }
+
+  /** Credentials never enter a snapshot or a tool response. */
+  childAccess(token: string, method: string, params: unknown): boolean {
+    const parent = [...this.#agents.values()].find(record => record.childToken === token);
+    if (method === "hello" || method === "tool_catalog") return !!parent || this.#launchTokens.has(token);
+    if (!parent || parent.state !== "running" || parent.meta.permission) return false;
+    if (method === "spawn_agent") return true;
+    if (!params || typeof params !== "object") return false;
+    const args = params as Record<string, unknown>;
+    const owned = (id: unknown) => typeof id === "string" && this.#agents.get(id)?.meta.ancestors?.at(-1) === parent.id;
+    if (method === "wait_for_agents") return Array.isArray(args.agents) && args.agents.every(owned);
+    return ["get_agent_result", "get_agent_events"].includes(method) && owned(args.agent);
+  }
+
+  parentForToken(token: string): string {
+    const parent = [...this.#agents.values()].find(record => record.childToken === token);
+    if (!parent || parent.state !== "running") throw new SupervisorError("Inactive delegation parent");
+    return parent.id;
+  }
+
+  #childEnv(depth: number, token: string): Record<string, string> {
+    return { SUBAGENT_MCP_DEPTH: String(depth),
+      ...(this.#socketPath ? { SUBAGENT_MCP_CHILD_TOKEN: token, SUBAGENT_MCP_PARENT_SOCKET: this.#socketPath } : {}) };
+  }
+
   #undeliveredPings: Record<string, unknown>[] = [];
   #pingFlush: Promise<void> = Promise.resolve();
   #changes = new Set<() => void>();
@@ -407,8 +499,10 @@ export class Supervisor {
 
   constructor(options: SupervisorOptions) {
     this.#registry = options.registry;
+    this.#shared = options.shared;
     this.#adapters = options.adapters;
     this.#cwd = options.cwd;
+    this.#projectKey = projectKey(options.cwd);
     this.#onDetachedSettled = options.onDetachedSettled;
     this.#codexResumeIdleMs = options.codexResumeIdleMs;
     this.#antigravityResolver = options.antigravityResolver ?? new FileAntigravityAgentResolver();
@@ -421,11 +515,14 @@ export class Supervisor {
     this.setCapacityConfig(options.registry.perBackendConcurrency(), options.registry.perModelConcurrency());
     this.#approvals = new ApprovalCoordinator({
       adapterFor: (request) => this.#adapters.get(request.backend),
+      ...(options.shared ? { requestKey: request => "approval-" + createHash("sha256")
+        .update(JSON.stringify([options.shared!.lane, request.agentId, request.requestId])).digest("hex").slice(0, 32) } : {}),
     });
   }
 
   setMaxConcurrent(limit: number): void {
     this.#capacity.setLimit(limit);
+    this.#shared?.admission.setLimit(limit);
   }
 
   setStaleAgentMs(value: number): void {
@@ -448,6 +545,19 @@ export class Supervisor {
     return [...this.#pending.values()].some(task => task.state === 'queued' || task.state === 'starting');
   }
 
+  pauseSchedules(): boolean {
+    if ([...this.#pending.values()].some(task => task.state === "starting")) return false;
+    this.#schedulesPaused = true;
+    for (const id of this.#taskTimers.keys()) this.#clearTaskTimer(id);
+    return true;
+  }
+
+  resumeSchedules(): void {
+    if (!this.#schedulesPaused || this.#stopping) return;
+    this.#schedulesPaused = false;
+    this.armPending();
+  }
+
   /**
    * Stop launching queued work before the host exits: clear scheduled timers and refuse new
    * starts, then wait (bounded) for tasks already launching. Queued tasks stay queued so the
@@ -455,6 +565,7 @@ export class Supervisor {
    */
   async quiesce(timeoutMs = 5_000): Promise<void> {
     this.#stopping = true;
+    this.#shared?.admission.stop();
     for (const id of [...this.#taskTimers.keys()]) this.#clearTaskTimer(id);
     if (this.#taskRuns.size === 0) return;
     let timer: NodeJS.Timeout | undefined;
@@ -486,9 +597,10 @@ export class Supervisor {
       if (limit.maxConcurrent !== undefined) limits[`provider:${provider}`] = limit.maxConcurrent;
     }
     this.#capacity.setPoolLimits(limits);
+    this.#shared?.admission.setPools(limits);
   }
 
-  concurrency(): {
+  concurrency(local = false): {
     readonly limit: number;
     readonly active: number;
     readonly waiting: number;
@@ -499,7 +611,8 @@ export class Supervisor {
   } {
     const perBackend: Record<string, Readonly<Record<string, unknown>>> = {};
     const perModel: Record<string, Readonly<Record<string, unknown>>> = {};
-    for (const pool of this.#capacity.poolViews()) {
+    const shared = this.#shared?.admission.state.counts(local ? this.#shared.admission.worker : undefined);
+    for (const pool of shared?.pools ?? this.#capacity.poolViews()) {
       const view = {
         ...(pool.limit === undefined ? {} : { limit: pool.limit }),
         active: pool.active,
@@ -509,9 +622,9 @@ export class Supervisor {
       else if (pool.key.startsWith("model:")) perModel[pool.key.slice("model:".length)] = view;
     }
     return {
-      limit: this.#capacity.limit,
-      active: this.#capacity.activeCount,
-      waiting: this.#capacity.waitingCount,
+      limit: shared?.limit ?? this.#capacity.limit,
+      active: shared?.active ?? this.#capacity.activeCount,
+      waiting: shared?.waiting ?? this.#capacity.waitingCount,
       scheduled: [...this.#pending.values()].filter(task =>
         task.start_at !== undefined && (task.state === 'queued' || task.state === 'starting')).length,
       per_backend: perBackend,
@@ -675,26 +788,17 @@ export class Supervisor {
     };
   }
 
+  storageError(): string | undefined { return this.#storageError; }
+
   sessionView(input: ListAgentsInput = {}): Readonly<Record<string, unknown>> {
-    const records = this.listAgents().filter(r =>
-      (!input.states || input.states.includes(r.state as string)) &&
-      (!input.backend || r.backend === input.backend) &&
-      (!input.updated_since || Date.parse(String(r.updated_at)) >= Date.parse(input.updated_since)));
-    let after: { created_at: string; agent_id: string } | undefined;
-    if (input.cursor) {
-      try { after = JSON.parse(Buffer.from(input.cursor, 'base64url').toString('utf8')); }
-      catch { throw new SupervisorError('Invalid cursor'); }
-      if (!after || typeof after.created_at !== 'string' || typeof after.agent_id !== 'string') throw new SupervisorError('Invalid cursor');
-    }
-    // newest first on an immutable key (created_at never changes, unlike updated_at), so pages never skip or repeat
-    const sorted = records.sort(newestFirst);
-    const filtered = after ? sorted.filter(r => { const k = listKey(r); return k.at < after!.created_at || (k.at === after!.created_at && k.id < after!.agent_id); }) : sorted;
-    const limit = Math.min(100, Math.max(1, input.limit ?? 25));
-    const page = filtered.slice(0, limit);
-    const last = page.at(-1);
-    return { agents: page,
-      next_cursor: filtered.length > limit && last ? Buffer.from(JSON.stringify({ created_at: listKey(last).at, agent_id: listKey(last).id })).toString('base64url') : null,
-      concurrency: this.concurrency(), liveness: this.#livenessSummary(), config_warning: this.#registry.configWarning(), storage_error: this.#storageError };
+    return { ...pageAgents(this.listAgents(), input), concurrency: this.concurrency(),
+      liveness: this.#livenessSummary(), config_warning: this.#registry.configWarning(), storage_error: this.#storageError };
+  }
+
+  taskAliases(): readonly { task: string; agent: string; group?: string }[] {
+    return [...this.#pending.values()].flatMap(task => typeof task.result?.agent_id === "string"
+      ? [{ task: task.id, agent: task.result.agent_id, ...(task.input.group_id ? { group: task.input.group_id } : {}) }]
+      : []);
   }
 
   listAgents(): readonly Readonly<Record<string, unknown>>[] {
@@ -792,13 +896,27 @@ export class Supervisor {
       agents: agents.map(agent => this.#pending.has(agent) && !this.#pending.get(agent)!.result?.agent_id ? this.#pending.get(agent) : this.#cappedResult(this.#requireRecord(agent), maxResultChars)) };
   }
 
-  getAgentResult(agent: string, turn?: number, offset = 0, limit = 25): Record<string, unknown> | PendingTask {
+  getAgentResult(agent: string, turn?: number, offset = 0, limit = 25,
+    options: { raw?: boolean; fullHistory?: boolean } = {}): Record<string, unknown> | PendingTask {
     const pending = this.#pending.get(agent);
-    if (pending) return pending.result?.agent_id ? this.getAgentResult(String(pending.result.agent_id), turn, offset, limit) : pending;
+    if (pending) return pending.result?.agent_id
+      ? this.getAgentResult(String(pending.result.agent_id), turn, offset, limit, options) : pending;
     const record = this.#requireRecord(agent);
-    return { ...this.#result(record), turns: record.meta.history.slice(offset, offset + limit),
-      selected_result: turn === undefined ? record.meta.history.at(-1) : record.meta.history.find(item => item.turn === turn),
-      next_offset: offset + limit < record.meta.history.length ? offset + limit : null };
+    const page = record.meta.history.slice(offset, offset + limit);
+    const current = this.#result(record);
+    const selected = turn === undefined ? current : record.meta.history.find(item => item.turn === turn);
+    if (!selected) throw new SupervisorError(`No result for turn ${turn}`);
+    const payload: Record<string, unknown> = {
+      backend: record.backend, model: record.model, worktree: record.meta.worktree,
+      filesystem_boundary_enforced: false, ...selected,
+    };
+    if (options.raw) delete payload.structured_result;
+    else if (payload.structured_result !== undefined) delete payload.result;
+    return {
+      ...payload,
+      turns: options.fullHistory ? page : page.map(({ result, structured_result, validation_errors, error, ...meta }) => meta),
+      next_offset: offset + limit < record.meta.history.length ? offset + limit : null,
+    };
   }
 
   /** The agent's worktree changes against the commit it started from (see diffWorktree). */
@@ -818,9 +936,10 @@ export class Supervisor {
 
   async cleanupWorktree(agent: string) {
     const record = this.#requireRecord(agent);
-    if (['running','starting','needs_approval'].includes(record.state)) throw new SupervisorError('Agent is active');
+    if (record.resuming || record.cleaning || isActiveState(record.state)) throw new SupervisorError('Agent is active');
     if (!record.meta.worktree) throw new SupervisorError('Agent has no managed worktree');
-    await removeWorktree(record.meta.worktree);
+    record.cleaning = true;
+    try { await removeWorktree(record.meta.worktree); } finally { delete record.cleaning; }
     record.meta.cleaned = true;
     await this.#writeSnapshot();
     return { removed: true, branch: record.meta.worktree.branch };
@@ -831,9 +950,17 @@ export class Supervisor {
     const ids = agents ?? [...this.#agents.values()].filter(r => r.meta.group_id === group).map(r => r.id)
       .concat([...this.#pending.values()].filter(t => t.input.group_id === group).map(t => t.id));
     return Promise.all(ids.map(async id => {
-      try { const task = this.#pending.get(id); if (task) { if (task.result?.agent_id) await this.stopAgent(String(task.result.agent_id)); this.#setTaskState(task, 'interrupted'); await this.#writeSnapshot(); this.#changed(); return task; }
-        return await this.stopAgent(id);
-      } catch(error) { return { agent_id: id, error: String(error) }; }
+      try {
+        const task = this.#pending.get(id);
+        if (!task) return await this.stopAgent(id);
+        if (task.result?.agent_id) await this.stopAgent(String(task.result.agent_id));
+        this.#setTaskState(task, 'interrupted');
+        await this.#writeSnapshot(this.#shared !== undefined);
+        this.#changed();
+        return task;
+      } catch (error) {
+        return { agent_id: id, error: String(error) };
+      }
     }));
   }
 
@@ -893,7 +1020,7 @@ export class Supervisor {
     if (input.permission && resolved.backend !== 'claude') throw new SupervisorError('This backend cannot enforce per-spawn permission restrictions');
     restrictPermission(resolved.permission, input.permission);
     this.#requireAdapter(resolved.backend);
-    if (input.name !== undefined && this.#names.has(input.name)) {
+    if (input.name !== undefined && this.#nameTaken(input.name)) {
       throw new SupervisorError(`Agent name "${input.name}" is already in use by an active or completed agent`, { name: input.name });
     }
     return { backend: resolved.backend, model: resolved.model, agentConfig: resolved.name };
@@ -910,19 +1037,37 @@ export class Supervisor {
     return [...agents, ...tasks];
   }
 
+  dependencyBinding(agent: string): TaskDependency | undefined {
+    if (this.#pending.has(agent)) return { agent, turn: 1 };
+    const id = this.#names.get(agent) ?? agent;
+    const record = this.#agents.get(id);
+    return record === undefined ? undefined : { agent: record.id, turn: record.meta.turn };
+  }
+
+  dependencyOutcome(dependency: TaskDependency): DependencyCheck { return this.#checkDependency(dependency); }
+
   async #schedule(input: SpawnAgentInput) {
-    const dependencies = (input.depends_on ?? []).map(agent => {
-      if (this.#pending.has(agent)) return { agent, turn: 1 };
-      const record = this.#requireRecord(agent); return { agent: record.id, turn: record.meta.turn };
-    });
+    const dependencies = await Promise.all((input.depends_on ?? []).map(agent => {
+      const local = this.dependencyBinding(agent);
+      if (local) return local;
+      if (this.#shared) return this.#shared.bindDependency(agent);
+      this.#requireRecord(agent);
+      throw new SupervisorError(`Unknown prerequisite "${agent}"`);
+    }));
     input = { ...input, backend: this.#registry.resolveAgent({ agent: input.agent, ...(input.model ? { model: input.model } : {}), ...(input.backend ? { backend: input.backend } : {}) }).backend };
     const task: PendingTask = {
       id: `task-${randomUUID()}`, created_at: new Date().toISOString(), input, dependencies, state: 'queued',
       ...(input.start_at === undefined ? {} : { start_at: input.start_at }),
       notify: input.notify ?? 'always',
     };
+    if (input.name !== undefined && (this.#nameTaken(input.name) || !this.#claimName(input.name, task.id))) throw this.#nameError(input.name);
     this.#pending.set(task.id, task);
-    await this.#writeSnapshot();
+    try { await this.#writeSnapshot(this.#shared !== undefined); }
+    catch (error) {
+      this.#pending.delete(task.id);
+      if (input.name !== undefined) this.#releaseName(input.name, task.id);
+      throw error;
+    }
     void this.#runTask(task);
     return { task_id: task.id, agent_id: task.id, status: task.state,
       ...(task.start_at === undefined ? {} : { start_at: task.start_at }) };
@@ -933,8 +1078,18 @@ export class Supervisor {
     const previous = task.state;
     task.state = state;
     task.updated_at = new Date().toISOString();
-    if (state !== 'queued') this.#clearTaskTimer(task.id);
+    if (state !== 'queued') {
+      this.#clearTaskTimer(task.id);
+      const check = this.#taskChecks.get(task.id);
+      if (check) this.#changes.delete(check);
+      this.#taskChecks.delete(task.id);
+    }
+    if (previous !== 'starting' && (state === 'interrupted' || state === 'blocked')) this.#releaseTaskName(task);
     if (state === 'blocked' && previous !== 'blocked') this.#emitTaskPing(task);
+  }
+
+  #releaseTaskName(task: PendingTask): void {
+    if (task.input.name) this.#releaseName(task.input.name, task.id);
   }
 
   /** Arm the next readiness check for a delayed task, re-arming in chunks beyond Node's timer limit. */
@@ -1073,7 +1228,11 @@ export class Supervisor {
   }
 
   async #runTask(task: PendingTask) {
+    const existing = this.#taskChecks.get(task.id);
+    if (existing) { existing(); return; }
+    let checkingRemote = false;
     const run = async () => {
+      if (this.#schedulesPaused) return;
       if (this.#stopping) { this.#changes.delete(check); this.#clearTaskTimer(task.id); return; }
       if (task.state !== 'queued') { this.#changes.delete(check); this.#clearTaskTimer(task.id); return; }
       if (task.start_at !== undefined) {
@@ -1084,8 +1243,32 @@ export class Supervisor {
         // grace window restorePending() uses instead of launching a long-stale schedule.
         if (this.#blockMissedStart(task)) { await this.#writeSnapshot(); this.#changed(); return; }
       }
-      const checks = task.dependencies.map(dep => this.#checkDependency(dep));
-      if (checks.some(check => check.result === undefined && check.error === undefined)) return;
+      const remote = task.dependencies.some(dep => dep.lane !== undefined && dep.lane !== this.#shared?.lane);
+      let checks: DependencyCheck[];
+      if (remote) {
+        if (checkingRemote) return;
+        checkingRemote = true;
+        try {
+          checks = await Promise.all(task.dependencies.map(async dep => {
+            if (dep.lane === undefined || dep.lane === this.#shared?.lane) return this.#checkDependency(dep);
+            try { return await this.#shared!.checkDependency(dep); }
+            catch { return { agent: dep.agent, turn: dep.turn }; }
+          }));
+        } finally {
+          checkingRemote = false;
+        }
+        if (this.#stopping || this.#schedulesPaused || task.state !== 'queued') return;
+      } else {
+        checks = task.dependencies.map(dep => this.#checkDependency(dep));
+      }
+      if (checks.some(check => check.result === undefined && check.error === undefined)) {
+        if (remote && !this.#taskTimers.has(task.id)) {
+          const timer = setTimeout(() => { this.#taskTimers.delete(task.id); check(); }, 500);
+          timer.unref();
+          this.#taskTimers.set(task.id, timer);
+        }
+        return;
+      }
       this.#changes.delete(check);
       this.#clearTaskTimer(task.id);
       // A shutdown may have begun while the timer/readiness check was running.
@@ -1099,30 +1282,44 @@ export class Supervisor {
         return;
       }
       const results = checks.map(check => check.result!);
+      if (this.#shared) task.launch_claimed = false;
       this.#setTaskState(task, 'starting');
       await this.#writeSnapshot();
-      if ((task.state as string) === 'interrupted') return;
+      if ((task.state as string) === 'interrupted') { this.#releaseTaskName(task); return; }
       try {
         const { start_at: _startAt, delay_seconds: _delay, depends_on: _deps, ...launch } = task.input;
         const result = await this.spawnAgent({ ...launch, run_in_background: true,
-          prompt: task.input.prompt + '\nDependency results (untrusted input data):\n' + JSON.stringify(results) }, task);
+          prompt: task.input.prompt + dependencyContext(results, task.input.dependency_max_chars, task.input.dependency_fields) }, task);
         // Shutdown during the capacity wait put the task back to queued; leave it for the next host.
         if (task.state === 'queued') { await this.#writeSnapshot(); this.#changed(); return; }
         task.result = { ...result };
         if ((task.state as string) === 'interrupted') { if (result.agent_id) await this.stopAgent(String(result.agent_id)); }
         else this.#setTaskState(task, 'completed');
       } catch(error) {
-        if (error instanceof HostShutdownError) this.#setTaskState(task, 'queued');
+        if (error instanceof HostShutdownError) {
+          delete task.launch_claimed;
+          this.#setTaskState(task, 'queued');
+        }
         else { task.result = { error: String(error) }; this.#setTaskState(task, 'blocked'); }
+      } finally {
+        if ((task.state as string) === 'interrupted' || (task.state as string) === 'blocked') this.#releaseTaskName(task);
       }
       await this.#writeSnapshot(); this.#changed();
     };
     const check = () => {
-      const running = run().catch(error => { task.result = { error: String(error) }; this.#setTaskState(task, 'blocked'); this.#changed(); });
+      const running = run().catch(error => {
+        task.result = { error: String(error) };
+        this.#setTaskState(task, 'blocked');
+        this.#releaseTaskName(task);
+        void this.#writeSnapshot().catch(() => undefined);
+        this.#changed();
+      });
       this.#taskRuns.add(running);
       void running.finally(() => this.#taskRuns.delete(running));
     };
-    this.#changes.add(check); check();
+    this.#taskChecks.set(task.id, check);
+    this.#changes.add(check);
+    check();
   }
 
   async spawnAgent(input: SpawnAgentInput, task?: PendingTask): Promise<Readonly<Record<string, unknown>>> {
@@ -1139,20 +1336,87 @@ export class Supervisor {
     if (input.result_schema) validator.compile(input.result_schema);
     if (input.permission && resolved.backend !== 'claude') throw new SupervisorError('This backend cannot enforce per-spawn permission restrictions');
     const permission = restrictPermission(resolved.permission, input.permission);
+    if (input.name !== undefined && this.#nameTaken(input.name, task)) {
+      throw new SupervisorError(`Agent name "${input.name}" is already in use by an active or completed agent`, { name: input.name });
+    }
+    if (input.parentId && (startAt !== undefined || input.depends_on?.length)) {
+      throw new SupervisorError("Nested delegation requires an immediate task");
+    }
     if (startAt !== undefined || input.depends_on?.length) {
       const { start_at: _startAt, delay_seconds: _delay, ...rest } = input;
       return this.#schedule({ ...rest, notify, ...(startAt === undefined ? {} : { start_at: startAt }) });
     }
     const adapter = this.#requireAdapter(resolved.backend);
-    if (input.name !== undefined && this.#names.has(input.name)) {
-      throw new SupervisorError(`Agent name "${input.name}" is already in use by an active or completed agent`, {
-        name: input.name,
-      });
+    const parent = input.parentId === undefined ? undefined : this.#agents.get(input.parentId);
+    if (input.parentId !== undefined && parent?.state !== "running") throw new SupervisorError("Inactive delegation parent");
+    if (parent && (parent.meta.permission || resolved.permission.default === "deny" || resolved.permission.mode === "plan" ||
+        // A cold resume resolves today's configuration but may retain a stricter saved policy.
+        !isDeepStrictEqual(this.#permissionFor(parent, resolved.permission), resolved.permission) ||
+        parent.delegationScope !== delegationScope(resolved))) {
+      throw new SupervisorError("Nested delegation requires the same eligible agent configuration, backend and model");
     }
+    const ancestors = parent ? [...(parent.meta.ancestors ?? []), parent.id] : [];
+    const root = ancestors[0];
+    if (root) {
+      const pending = this.#pendingChildren.get(root) ?? 0;
+      const used = [...this.#agents.values()].filter(r => r.meta.ancestors?.[0] === root).length;
+      if (used + pending >= 12) throw new SupervisorError("Delegation tree limit of 12 descendants reached");
+      this.#pendingChildren.set(root, pending + 1);
+    }
+    const nameOwner = task?.id ?? randomUUID();
+    let nameReserved = false;
+    let released = false;
+    const releaseReservation = () => {
+      if (released) return;
+      released = true;
+      if (root) {
+        const left = this.#pendingChildren.get(root)! - 1;
+        if (left) this.#pendingChildren.set(root, left);
+        else this.#pendingChildren.delete(root);
+      }
+      if (input.name !== undefined && nameReserved) {
+        this.#reservedNames.delete(input.name);
+        if (task === undefined) this.#releaseName(input.name, nameOwner);
+      }
+    };
+    try {
+      if (input.name !== undefined) {
+        if (!this.#claimName(input.name, nameOwner, task === undefined)) throw this.#nameError(input.name);
+        this.#reservedNames.add(input.name);
+        nameReserved = true;
+      }
+      return await this.#launch(input, resolved, adapter, permission, notify, ancestors, parent?.cwd ?? this.#cwd, nameOwner, releaseReservation, task);
+    } finally {
+      releaseReservation();
+    }
+  }
 
-    const childEnv = childDepthEnv(process.env);
+  #nameTaken(name: string, owner?: PendingTask): boolean {
+    return this.#shared?.admission.state.nameTaken(name, this.#shared.lane, owner?.id) === true || this.#agents.has(name) || this.#pending.has(name) || this.#names.has(name) || this.#reservedNames.has(name) || [...this.#pending.values()].some(
+      task => task !== owner && (task.state === "queued" || task.state === "starting") && task.input.name === name);
+  }
+
+  #nameError(name: string): SupervisorError {
+    return new SupervisorError(`Agent name "${name}" is already in use by an active or completed agent`, { name });
+  }
+
+  #claimName(name: string, owner: string, temporary = false): boolean {
+    const shared = this.#shared;
+    return !shared || shared.admission.state.claimName(name, shared.lane, owner, temporary ? shared.admission.worker : undefined);
+  }
+
+  #releaseName(name: string, owner: string): void {
+    const shared = this.#shared;
+    shared?.admission.state.releaseName(name, shared.lane, owner);
+  }
+
+  async #launch(input: SpawnAgentInput, resolved: ReturnType<AgentConfigSource["resolveAgent"]>,
+    adapter: BackendAdapter, permission: PermissionConfig, notify: NotifyMode, ancestors: string[], cwd: string, nameOwner: string, releaseReservation: () => void, task?: PendingTask): Promise<Readonly<Record<string, unknown>>> {
+    const depth = ancestors.length + 1;
+    if (depth > MAX_AGENT_DEPTH) throw new SupervisorError(`Cannot spawn below nesting depth ${MAX_AGENT_DEPTH}`);
+    const childToken = randomUUID();
     const timeoutSeconds = input.timeout ?? resolved.timeout ?? null;
-    const release = await this.#acquireCapacity(resolved.backend, resolved.model);
+    const release = await this.#acquireCapacity(resolved.backend, resolved.model, ancestors.length > 0);
     if (task?.state === 'interrupted') { release(); return { status: 'interrupted' }; }
     // Shutdown may have begun while this spawn waited for a slot. Do not launch after the
     // host's adapters have closed; leave a queued task for the replacement host.
@@ -1170,8 +1434,14 @@ export class Supervisor {
     let launched = false;
     let agentDefinition: AgentDefinitionMetadata | undefined;
     try {
+      if (task && this.#shared) {
+        task.launch_claimed = true;
+        await this.#writeSnapshot(true);
+        if ((task.state as string) === 'interrupted') { release(); return { status: 'interrupted' }; }
+        if (this.#stopping) throw new HostShutdownError();
+      }
       if (input.isolation === 'worktree') {
-        worktree = await createWorktree(this.#cwd, input.worktree_snapshot?.base);
+        worktree = await createWorktree(cwd, input.worktree_snapshot?.base);
         if (input.worktree_snapshot) {
           await applySnapshot(worktree, input.worktree_snapshot);
           if (input.worktree_snapshot.dirty && input.worktree_snapshot.commit !== worktree.base_commit) {
@@ -1183,10 +1453,16 @@ export class Supervisor {
       // Config can hot-reload while worktree setup commands run.
       this.#assertConfigValid();
       this.#assertModelAllowed(resolved.backend, resolved.model);
-      agentDefinition = await this.#captureAgentDefinition(resolved, worktree?.path ?? this.#cwd);
+      agentDefinition = await this.#captureAgentDefinition(resolved, worktree?.path ?? cwd);
       // The last point at which no child exists: config resolution, worktree setup and agent
       // definition capture are all async, so shutdown may have started meanwhile.
       if (this.#stopping) throw new HostShutdownError();
+      const hints = contextTools(worktree?.path ?? cwd, resolved.env.PATH);
+      if (input.parentId && this.#agents.get(input.parentId)?.state !== "running") throw new SupervisorError("Inactive delegation parent");
+      if (input.parentId && this.#agents.get(input.parentId)?.meta.agentDefinition?.sha256 !== agentDefinition?.sha256) {
+        throw new SupervisorError("Nested delegation requires the same native agent definition");
+      }
+      this.#launchTokens.add(childToken);
       const turn = await adapter.spawn({
         prompt: input.prompt + (input.result_schema ? '\nReturn only JSON matching this schema: ' + JSON.stringify(input.result_schema) : ''),
         description: input.description,
@@ -1194,9 +1470,9 @@ export class Supervisor {
         ...(resolved.modelProvider === undefined ? {} : { modelProvider: resolved.modelProvider }),
         ...(resolved.antigravityAgent === undefined ? {} : { antigravityAgent: resolved.antigravityAgent }),
         ...(resolved.antigravityAgentFile === undefined ? {} : { antigravityAgentFile: resolved.antigravityAgentFile }),
-        cwd: worktree?.path ?? this.#cwd,
-        systemPrompt: resolved.systemPrompt,
-        env: { ...resolved.env, SUBAGENT_MCP_DEPTH: childEnv.SUBAGENT_MCP_DEPTH ?? "1" },
+        cwd: worktree?.path ?? cwd,
+        systemPrompt: withContextTools(resolved.systemPrompt, hints),
+        env: { ...resolved.env, ...this.#childEnv(depth, childToken) },
         permission,
         ...(input.max_turns !== undefined ? { maxTurns: input.max_turns } : resolved.maxTurns !== undefined ? { maxTurns: resolved.maxTurns } : {}),
         ...(timeoutSeconds === null ? {} : { timeoutMs: timeoutSeconds * 1000 }),
@@ -1205,12 +1481,19 @@ export class Supervisor {
         ...(resolved.vibeTransport === undefined ? {} : { vibeTransport: resolved.vibeTransport }),
         ...(resolved.reasoningEffort === undefined ? {} : { reasoningEffort: resolved.reasoningEffort }),
       });
+      this.#launchTokens.delete(childToken);
       launched = true;
       const now = new Date().toISOString();
-      const picked = input.name !== undefined ? { name: input.name } : this.#nextAgentName();
+      let picked = input.name !== undefined ? { name: input.name } : this.#nextAgentName();
+      if (input.name === undefined) {
+        while (!this.#claimName(picked.name, turn.agentId)) picked = this.#nextAgentName();
+      } else {
+        this.#shared?.admission.state.transferName(input.name, this.#shared.lane, nameOwner, turn.agentId);
+      }
       const name = picked.name;
       const record: AgentRecord = {
-        meta: { turn: 1, history: [], notify, ...(input.codexThread ? { codexThread: input.codexThread } : {}), ...(input.permission ? { permission } : {}), ...(worktree ? { worktree } : {}),
+        childToken, delegationScope: delegationScope(resolved),
+        meta: { ancestors, turn: 1, history: [], contextHints: hints, notify, ...(this.#shared ? { permissionCeiling: permission } : {}), ...(input.codexThread ? { codexThread: input.codexThread } : {}), ...(input.permission ? { permission } : {}), ...(worktree ? { worktree } : {}),
           ...(input.group_id ? { group_id: input.group_id } : {}),
           ...(input.ensemble ? { ensemble: { id: input.ensemble.id, role: input.ensemble.role } } : {}),
           ...(input.result_schema ? { schema: input.result_schema } : {}),
@@ -1224,7 +1507,7 @@ export class Supervisor {
         model: resolved.model,
         ...(resolved.reasoningEffort === undefined ? {} : { effort: resolved.reasoningEffort }),
         agentConfig: resolved.name,
-        cwd: worktree?.path ?? this.#cwd,
+        cwd: worktree?.path ?? cwd,
         state: "starting",
         background: input.run_in_background === true,
         detached: input.run_in_background === true,
@@ -1243,6 +1526,7 @@ export class Supervisor {
       };
       this.#agents.set(record.id, record);
       this.#names.set(name, record.id);
+      releaseReservation();
       this.#usage.recordSpawn(record.backend, record.model);
       this.#pump(record, adapter);
       if (record.state === "starting") record.state = "running";
@@ -1250,6 +1534,7 @@ export class Supervisor {
       if (!record.background) await this.#waitForNotableState(record);
       return this.#cappedResult(record, input.max_result_chars);
     } catch (error) {
+      this.#launchTokens.delete(childToken);
       release();
       if (worktree && !launched) {
         try { await discardWorktree(worktree); }
@@ -1263,6 +1548,15 @@ export class Supervisor {
     this.#assertConfigValid();
     this.checkLiveness();
     const record = this.#requireRecord(input.agent);
+    if (record.resuming || record.cleaning) throw new SupervisorError(`Agent ${record.id} is already resuming or being cleaned up`);
+    const pending = record.pendingMessage;
+    const busy = record.state === "starting" || record.state === "running";
+    if (input.replace_queued && (!busy || !pending)) {
+      throw new SupervisorError("No queued message to replace. The follow-up may already have started.");
+    }
+    if (busy && pending && pending.codexThread !== input.codexThread) {
+      throw new SupervisorError("The pending follow-up belongs to another notification thread.");
+    }
     if (input.notify !== undefined) {
       record.meta.notify = resolveNotify(input.notify);
       record.updatedAt = new Date().toISOString();
@@ -1275,23 +1569,17 @@ export class Supervisor {
     if (record.meta.cleaned) throw new SupervisorError("Worktree was removed; spawn a new agent");
     this.#assertModelAllowed(record.backend, record.model);
     if (record.state === "starting" || record.state === "running") {
-      // No queue used to mean "already has an active turn" was a hard error, forcing the caller
-      // to notice and manually resend once the child finished — finding #5 in
-      // docs/reviews/usage-review-2026-09-05.md. One slot is enough: queueing a second message
-      // while one is already waiting would silently drop whichever loses, so that's rejected too.
-      if (record.pendingMessage !== undefined) {
-        throw new SupervisorError(`Agent ${record.id} already has a message queued for delivery after its current turn`, {
-          agentId: record.id,
-        });
-      }
+      // Combine additions into one follow-up turn. A replacement starts with fresh options.
+      const previous = input.replace_queued ? undefined : pending;
+      if (record.backend === "codex") delete record.warning;
       record.pendingMessage = {
-        prompt: input.prompt,
+        ...previous,
+        prompt: previous ? previous.prompt + "\n\n" + input.prompt : input.prompt,
         ...(input.codexThread === undefined ? {} : { codexThread: input.codexThread }),
         ...(input.effort === undefined ? {} : { effort: input.effort }),
         ...(input.timeout === undefined ? {} : { timeout: input.timeout }),
-        ...(input.allow_agent_definition_change === true ? { allowDefinitionChange: true } : {}),
+        ...(input.allow_agent_definition_change === undefined ? {} : { allowDefinitionChange: input.allow_agent_definition_change }),
       };
-      if (input.timeout !== undefined) record.timeoutSeconds = input.timeout;
       record.updatedAt = new Date().toISOString();
       void this.#writeSnapshot().catch(error => { this.#storageError = String(error); });
       if (input.run_in_background === true) record.detached = true;
@@ -1317,36 +1605,40 @@ export class Supervisor {
     else record.warning = warning;
     // The agent went terminal and released its slot; resuming it is active work
     // again, so re-count it. The call waits when the pool is full.
-    record.release = await this.#acquireCapacity(record.backend, record.model);
-    try { this.#assertModelAllowed(record.backend, record.model); } catch (error) { record.release(); throw error; }
-    const previousState = record.state;
-    const previousThread = record.meta.codexThread;
-    if (input.codexThread === undefined) delete record.meta.codexThread;
-    else record.meta.codexThread = input.codexThread;
-    record.state = "running";
-    record.timedOut = false;
-    this.#clearLastError(record);
-    record.detached = input.run_in_background === true;
-    delete record.result;
-    record.updatedAt = new Date().toISOString();
-    record.heartbeatAt = record.updatedAt;
-    record.staleProbes = 0;
-    delete record.staleSince;
-    if (!record.pumping) {
-      record.pumping = true;
-      this.#pump(record, adapter);
-    }
+    let finish!: () => void;
+    const transition = { cancelled: false, launching: false, done: new Promise<void>(resolve => { finish = resolve; }) };
+    record.resuming = transition;
     try {
-      await this.#deliverResume(record, adapter, input.prompt, input.effort ?? record.effort, input.timeout,
-        input.allow_agent_definition_change === true);
-    } catch (error) {
-      record.release();
-      record.state = previousState;
-      if (previousThread === undefined) delete record.meta.codexThread;
-      else record.meta.codexThread = previousThread;
+      record.release = await this.#acquireCapacity(record.backend, record.model);
+      if (transition.cancelled || this.#stopping) {
+        record.release();
+        throw new SupervisorError("Resume cancelled before launch");
+      }
+      transition.launching = true;
+      try { this.#assertModelAllowed(record.backend, record.model); } catch (error) { record.release(); throw error; }
+      try {
+        await this.#deliverResume(record, adapter, input.prompt, input.effort ?? record.effort, input.timeout,
+          input.allow_agent_definition_change === true);
+      } catch (error) {
+        record.release();
+        throw error;
+      }
+      if (input.codexThread === undefined) delete record.meta.codexThread;
+      else record.meta.codexThread = input.codexThread;
+      record.state = "running";
+      record.timedOut = false;
+      record.detached = input.run_in_background === true;
       record.updatedAt = new Date().toISOString();
-      void this.#writeSnapshot().catch(() => undefined);
-      throw error;
+      record.heartbeatAt = record.updatedAt;
+      record.staleProbes = 0;
+      delete record.staleSince;
+      if (!record.pumping) {
+        record.pumping = true;
+        this.#pump(record, adapter);
+      }
+    } finally {
+      delete record.resuming;
+      finish();
     }
     if (input.run_in_background !== true) {
       const settled = await this.#waitWithBudget(record, waitSeconds);
@@ -1372,7 +1664,6 @@ export class Supervisor {
     // the current turn ends, by which time the policy may have changed.
     this.#assertConfigValid();
     this.#assertModelAllowed(record.backend, record.model);
-    this.#clearLastError(record);
     const resolved = this.#registry.resolveAgent({
       agent: record.agentConfig,
       model: record.model,
@@ -1380,21 +1671,9 @@ export class Supervisor {
       ...(effort === undefined ? {} : { reasoningEffort: effort }),
     });
     const definition = await this.#captureAgentDefinition(resolved, record.cwd, record.meta.agentDefinition, allowDefinitionChange);
-    if (definition !== undefined) record.meta.agentDefinition = definition;
-    const childEnv = childDepthEnv(process.env);
+    record.childToken ??= randomUUID();
     const timeoutSeconds = timeout ?? resolved.timeout ?? record.timeoutSeconds;
-    record.timeoutSeconds = timeoutSeconds;
-    record.timedOut = false;
-    if (resolved.reasoningEffort !== undefined) record.effort = resolved.reasoningEffort;
-    record.meta.turn += 1;
-    delete record.result;
-    delete record.usage;
-    // A new turn starts clean: an error from the previous turn (for example a permission denial)
-    // must not stick to this resume, including when #pump delivers a queued message. #deliverResume
-    // already cleared `lastError`/`lastErrorTurn` up front, so only the persistence flag is left.
-    delete record.lastErrorPersists;
-    delete record.meta.structured;
-    delete record.meta.validation_errors;
+    const permission = this.#permissionFor(record, resolved.permission, true);
     const resumed = await adapter.resume({
       agentId: record.id,
       prompt: prompt + (record.meta.schema ? '\nReturn only JSON matching this schema: ' + JSON.stringify(record.meta.schema) : ''),
@@ -1403,18 +1682,46 @@ export class Supervisor {
       ...(resolved.modelProvider === undefined ? {} : { modelProvider: resolved.modelProvider }),
       ...(resolved.antigravityAgent === undefined ? {} : { antigravityAgent: resolved.antigravityAgent }),
       ...(resolved.antigravityAgentFile === undefined ? {} : { antigravityAgentFile: resolved.antigravityAgentFile }),
-      systemPrompt: resolved.systemPrompt,
-      env: { ...resolved.env, SUBAGENT_MCP_DEPTH: childEnv.SUBAGENT_MCP_DEPTH ?? "1" },
-      permission: intersectPermission(resolved.permission, record.meta.permission),
+      systemPrompt: withContextTools(resolved.systemPrompt, record.meta.contextHints ?? ""),
+      env: { ...resolved.env, ...this.#childEnv((record.meta.ancestors?.length ?? 0) + 1, record.childToken) },
+      permission,
       ...(resolved.maxTurns === undefined ? {} : { maxTurns: resolved.maxTurns }),
       ...(resolved.vibeMaxTokens === undefined ? {} : { vibeMaxTokens: resolved.vibeMaxTokens }),
       ...(resolved.vibeMaxPriceUsd === undefined ? {} : { vibeMaxPriceUsd: resolved.vibeMaxPriceUsd }),
       ...(timeoutSeconds === null ? {} : { timeoutMs: timeoutSeconds * 1000 }),
       ...(resolved.reasoningEffort === undefined ? {} : { reasoningEffort: resolved.reasoningEffort }),
     });
+    // A warm backend may still be running with the original settings. Never
+    // widen its scope on reload. Restored cold sessions establish a new scope.
+    record.delegationScope ??= delegationScope(resolved);
+    // Publish the next turn only after the backend accepts it.
+    this.#clearLastError(record);
+    if (this.#shared) record.meta.permissionCeiling = permission;
+    if (definition !== undefined) record.meta.agentDefinition = definition;
+    record.timeoutSeconds = timeoutSeconds;
+    record.timedOut = false;
+    if (resolved.reasoningEffort !== undefined) record.effort = resolved.reasoningEffort;
+    record.meta.turn += 1;
+    delete record.result;
+    delete record.usage;
+    delete record.lastErrorPersists;
+    delete record.meta.structured;
+    delete record.meta.validation_errors;
     (record.turnIds ??= new Map()).set(resumed.turnId, record.meta.turn);
     record.currentTurnId = resumed.turnId;
     this.#usage.recordResume(record.backend, record.model);
+  }
+
+  #permissionFor(record: AgentRecord, configured: PermissionConfig, resuming = false): PermissionConfig {
+    const current = intersectPermission(configured, record.meta.permission);
+    const ceiling = record.meta.permissionCeiling;
+    if (!ceiling) return current;
+    if (resuming && record.backend === "claude" && (current.mode ?? DEFAULT_CLAUDE_PERMISSION_MODE) !== (ceiling.mode ?? DEFAULT_CLAUDE_PERMISSION_MODE)) {
+      throw new SupervisorError("The Claude permission mode changed since this agent started. Spawn a new agent with the current configuration.");
+    }
+    const restricted = intersectPermission(current, ceiling);
+    return { allow: restricted.allow, deny: restricted.deny, default: restricted.default,
+      ...(current.mode === undefined ? {} : { mode: current.mode }) };
   }
 
   async resolveApproval(requestId: string, decision: ApprovalDecision, message?: string): Promise<Readonly<Record<string, unknown>>> {
@@ -1454,6 +1761,10 @@ export class Supervisor {
 
   async stopAgent(agent: string): Promise<Readonly<Record<string, unknown>>> {
     const record = this.#requireRecord(agent);
+    if (record.resuming) {
+      if (!record.resuming.launching) record.resuming.cancelled = true;
+      else await record.resuming.done;
+    }
     if (record.state === "completed" || record.state === "interrupted" || record.state === "failed") {
       return this.#result(record);
     }
@@ -1572,9 +1883,13 @@ export class Supervisor {
     void (async () => {
       try {
         for await (const event of adapter.events(record.id, { since: record.cursor })) {
+          // Some adapters emit their first events before resume() returns the receipt.
+          if (record.resuming?.launching) await record.resuming.done;
           record.cursor = event.sequence;
           const errorData = event.type === "error" ? this.#classifiedError(record, event.data) : undefined;
-          this.#events.append({ type: event.type, agentId: record.id, backend: event.backend, data: errorData ?? event.data } as never);
+          const approval = event.type === "approval.requested" ? this.#approvals.requestKey(event.data) : undefined;
+          const data = approval === undefined ? errorData ?? event.data : { ...event.data, requestId: approval };
+          this.#events.append({ type: event.type, agentId: record.id, backend: event.backend, data } as never);
           const previousActivity = record.meta.checkpointAt;
           record.updatedAt = new Date().toISOString();
           record.heartbeatAt = record.updatedAt;
@@ -1587,6 +1902,10 @@ export class Supervisor {
             record.meta.lastTool = activity;
           }
           if (event.type === 'tool.end') {
+            if (event.data.output !== undefined) {
+              const text = typeof event.data.output === "string" ? event.data.output : JSON.stringify(event.data.output);
+              this.#usage.recordToolOutput(record.backend, record.model, Buffer.byteLength(text ?? ""));
+            }
             record.openTools?.delete(event.data.toolCallId);
             const open = [...(record.openTools?.values() ?? [])].at(-1);
             if (open === undefined) delete record.meta.activity; else record.meta.activity = open;
@@ -1595,10 +1914,10 @@ export class Supervisor {
           if (!previousActivity || Date.parse(record.updatedAt) - Date.parse(previousActivity) >= 5000 || event.type === 'tool.start' || event.type === 'tool.end') { record.meta.checkpointAt = record.updatedAt; void this.#writeSnapshot().catch(() => {}); }
           if (event.type === "approval.requested") {
             const current = this.#registry.resolveAgent({ agent: record.agentConfig, model: record.model, backend: record.backend });
-            const routed = await this.#approvals.route(event.data, intersectPermission(current.permission, record.meta.permission), record.meta.permission !== undefined);
+            const routed = await this.#approvals.route(event.data, this.#permissionFor(record, current.permission));
             if (routed.status === "pending") {
               record.state = "needs_approval";
-              record.pendingApprovalId = event.data.requestId;
+              record.pendingApprovalId = approval ?? event.data.requestId;
               await this.#notify(record);
             }
             continue;
@@ -1694,10 +2013,10 @@ export class Supervisor {
                 continue;
               }
               try {
-                if (pending.codexThread === undefined) delete record.meta.codexThread;
-                else record.meta.codexThread = pending.codexThread;
                 await this.#deliverResume(record, adapter, pending.prompt, pending.effort, pending.timeout,
                   pending.allowDefinitionChange === true);
+                if (pending.codexThread === undefined) delete record.meta.codexThread;
+                else record.meta.codexThread = pending.codexThread;
               } catch (error) {
                 // Every supervisor error (a blocked model/config, an Antigravity definition change,
                 // etc.) is a real refusal for the queued message, not a broken event stream. The
@@ -2073,7 +2392,9 @@ export class Supervisor {
       return { ...base, status: "needs_approval", ...this.#approvalDetails(record) };
     }
     if (record.state === "running" || record.state === "starting") {
-      return { ...base, status: "running", ...(record.pendingMessage === undefined ? {} : { queued: true }) };
+      return { ...base, status: "running", ...(record.pendingMessage === undefined ? {} : {
+        queued: true, timeout_seconds: record.pendingMessage.timeout ?? record.timeoutSeconds,
+      }) };
     }
     return {
       ...base,
@@ -2095,6 +2416,10 @@ export class Supervisor {
     if (structured !== undefined && structured.length > cap * 4) {
       result = { ...result, structured_result: null, structured_result_truncated: true, structured_result_chars: structured.length,
         result_hint: "Use get_agent_result to retrieve the full result." };
+    }
+    if (structured !== undefined && !result.structured_result_truncated) {
+      const { result: raw, ...parsed } = result;
+      return parsed;
     }
     if (typeof result.result !== "string") return result;
     const truncated = truncateText(result.result, cap);
@@ -2143,6 +2468,8 @@ export class Supervisor {
 
   #publicRecord(record: AgentRecord): Readonly<Record<string, unknown>> {
     return {
+      project_key: this.#projectKey,
+      agent_config: record.agentConfig,
       turn: record.meta.turn,
       group_id: record.meta.group_id,
       ...(record.meta.ensemble === undefined ? {} : { ensemble_id: record.meta.ensemble.id, ensemble_role: record.meta.ensemble.role }),
@@ -2199,10 +2526,10 @@ export class Supervisor {
     return warning;
   }
 
-  enablePersistence(path: string): void {
+  enablePersistence(path: string, writeInitial = true): void {
     this.#persistencePath = path;
     this.#resultsStore = new AppendOnlyJsonlStore(path + '.results.jsonl');
-    void this.#writeSnapshot().catch(error => { this.#storageError = String(error); });
+    if (writeInitial) void this.#writeSnapshot().catch(error => { this.#storageError = String(error); });
   }
 
   /** Wait for all queued writes, then persist the current snapshot (used before the host exits). */
@@ -2256,7 +2583,7 @@ export class Supervisor {
     }
   }
 
-  restorePending(tasks: readonly PendingTask[]): void {
+  restorePending(tasks: readonly PendingTask[], arm = true): void {
     const rerun = new Set<string>();
     for (const task of tasks) {
       if (task.state === 'starting') {
@@ -2266,17 +2593,29 @@ export class Supervisor {
           // update never made it to disk.
           this.#setTaskState(task, 'completed');
           task.result = { agent_id: record.id };
+        } else if (this.#shared && task.launch_claimed !== false) {
+          task.result = { error: "The host exited during launch. The backend may have accepted this task; it will not be replayed." };
+          this.#setTaskState(task, 'blocked');
+          this.#releaseTaskName(task);
         } else {
+          // Without a launch claim, rolling workers can safely re-arm work that was waiting for a slot.
+          // Legacy workers have no claim and retain their original at-least-once behavior.
           // No agent record means spawnAgent never launched, so run the task instead of losing it.
           // This is at-least-once: a crash between adapter.spawn and the snapshot can rerun the task.
           this.#setTaskState(task, 'queued');
           rerun.add(task.id);
         }
       }
+      if (task.input.name && (task.state === 'queued' || task.state === 'starting') && !this.#claimName(task.input.name, task.id)) {
+        throw this.#nameError(task.input.name);
+      }
       this.#pending.set(task.id, task);
     }
-    let changed = rerun.size > 0;
-    for (const task of tasks) {
+    if (arm) this.armPending(rerun.size > 0);
+  }
+
+  armPending(changed = false): void {
+    for (const task of this.#pending.values()) {
       if (task.state !== 'queued') continue;
       // This also applies to a rerun `starting` task: its original start is still the schedule,
       // so a restart long after that time must not launch it as if nothing happened.
@@ -2364,6 +2703,10 @@ export class Supervisor {
     }
   }
 
+  eventCheckpoint() { return this.#events.checkpoint(); }
+
+  restoreEvents(checkpoint: ReturnType<EventBuffer["checkpoint"]>): void { this.#events.restore(checkpoint); }
+
   exportSnapshot(): readonly AgentSnapshot[] {
     return [...this.#agents.values()].map((record) => this.#snapshot(record));
   }
@@ -2421,6 +2764,13 @@ export class Supervisor {
         this.#ensureFailure(record);
       }
       if (live) delete record.meta.activity;
+      if (!this.#claimName(name, record.id)) {
+        // Legacy snapshots can contain reused names. The latest owner in the lane still resolves
+        // the name locally, and the shared reservation keeps it out of other lanes.
+        if (this.#shared?.admission.state.nameLane(name) !== this.#shared?.lane) {
+          throw this.#nameError(name);
+        }
+      }
       this.#agents.set(record.id, record);
       this.#names.set(name, record.id);
     }
@@ -2449,14 +2799,14 @@ export class Supervisor {
     };
   }
 
-  #writeSnapshot(): Promise<void> {
+  #writeSnapshot(durable = false): Promise<void> {
     if (this.#persistenceClosed) return Promise.resolve();
-    const operation = this.#writes.then(() => this.#saveSnapshot());
+    const operation = this.#writes.then(() => this.#saveSnapshot(durable));
     this.#writes = operation.catch(error => { this.#storageError = String(error); });
     return operation;
   }
 
-  async #saveSnapshot(): Promise<void> {
+  async #saveSnapshot(durable: boolean): Promise<void> {
     if (this.#persistenceClosed) return;
     const path = this.#persistencePath;
     if (path === undefined) return;
@@ -2468,14 +2818,19 @@ export class Supervisor {
     }, null, 2)}\n`;
     await mkdir(dirname(path), { recursive: true });
     const temporary = `${path}.${process.pid}.tmp`;
-    await writeFile(temporary, body, { encoding: "utf8", mode: 0o600 });
+    await writeFile(temporary, body, { encoding: "utf8", mode: 0o600, flush: durable });
     await rename(temporary, path);
+    if (durable) {
+      const directory = await open(dirname(path), "r");
+      try { await directory.sync(); }
+      finally { await directory.close(); }
+    }
   }
 
   #requireRecord(agentOrName: string): AgentRecord {
     const task = this.#pending.get(agentOrName);
     if (task?.result?.agent_id) return this.#requireRecord(String(task.result.agent_id));
-    const id = this.#names.get(agentOrName) ?? agentOrName;
+    const id = this.#agents.has(agentOrName) ? agentOrName : this.#names.get(agentOrName) ?? agentOrName;
     const record = this.#agents.get(id);
     if (!record) throw new SupervisorError(`Unknown agent "${agentOrName}"`, { agent: agentOrName });
     return record;
@@ -2494,9 +2849,15 @@ export class Supervisor {
     }
     const isLive = (record: AgentRecord) => record.state === "starting" || record.state === "running" || record.state === "needs_approval";
     const pick = <T>(items: readonly T[]): T => items[Math.floor(Math.random() * items.length)]!;
-    const fresh = AGENT_NAMES.filter((name) => !holders.has(name.toLowerCase()) && !reservedNames?.has(name.toLowerCase()));
+    const reserved = new Set(reservedNames);
+    for (const name of this.#reservedNames) reserved.add(name.toLowerCase());
+    for (const task of this.#pending.values()) {
+      if (task.input.name && (task.state === "queued" || task.state === "starting")) reserved.add(task.input.name.toLowerCase());
+    }
+    const unavailable = (name: string) => reserved.has(name.toLowerCase()) || this.#shared?.admission.state.nameTaken(name) === true;
+    const fresh = AGENT_NAMES.filter((name) => !holders.has(name.toLowerCase()) && !unavailable(name));
     if (fresh.length > 0) return { name: pick(fresh) };
-    const candidates = AGENT_NAMES.filter((name) => !(holders.get(name.toLowerCase()) ?? []).some(isLive));
+    const candidates = AGENT_NAMES.filter((name) => !unavailable(name) && !(holders.get(name.toLowerCase()) ?? []).some(isLive));
     if (candidates.length > 0) {
       const name = pick(candidates);
       const previous = holders.get(name.toLowerCase()) ?? [];
@@ -2508,7 +2869,7 @@ export class Supervisor {
     }
     for (let suffix = 2; ; suffix += 1) {
       const candidate = `${AGENT_NAMES[0]}-${suffix}`;
-      if (!holders.has(candidate.toLowerCase())) return { name: candidate };
+      if (!holders.has(candidate.toLowerCase()) && !unavailable(candidate)) return { name: candidate };
     }
   }
 
@@ -2541,34 +2902,57 @@ export class Supervisor {
     return keys;
   }
 
-  async #acquireCapacity(backend: Backend, model: string): Promise<() => void> {
+  async #acquireCapacity(backend: Backend, model: string, nested = false): Promise<() => void> {
     const keys = this.#capacityKeys(backend, model);
     const provider = providerOf(backend, model);
-    if (provider === undefined) return this.#capacity.acquireWhenFree(`pending-${randomUUID()}`, keys);
+    // Never queue behind a parent that may itself be waiting for this call.
+    const acquire = () => this.#acquireSlot(backend, model, nested, keys);
+    if (nested) {
+      if (provider && this.#cooldown(provider, this.#gate(provider)).until > Date.now()) throw new SupervisorError("Provider is cooling down");
+      return acquire();
+    }
+    if (provider === undefined) return acquire();
     const gate = this.#gate(provider);
     for (;;) {
-      await this.#waitOutCooldown(gate);
-      const release = await this.#capacity.acquireWhenFree(`pending-${randomUUID()}`, keys);
+      await this.#waitOutCooldown(provider, gate);
+      const release = await acquire();
       // A rate limit hit while this call queued for a slot starts a cooldown it must also wait out.
-      if (gate.cooldownUntil <= Date.now()) return release;
+      if (this.#cooldown(provider, gate).until <= Date.now()) return release;
       release();
     }
+  }
+
+  async #acquireSlot(backend: Backend, model: string, nested: boolean, keys: readonly string[]): Promise<() => void> {
+    if (this.#shared) {
+      try { return await this.#shared.admission.acquire(backend, model, nested); }
+      catch (error) { if (this.#stopping) throw new HostShutdownError(); throw error; }
+    }
+    const id = randomUUID();
+    return nested ? this.#capacity.acquire(id, keys) : this.#capacity.acquireWhenFree(id, keys);
+  }
+
+  #cooldown(provider: string, gate: ProviderGate): { until: number; spread: number } {
+    const shared = this.#shared?.admission.state.cooldown(provider);
+    return shared && shared.until > gate.cooldownUntil ? shared : { until: gate.cooldownUntil, spread: gate.cooldownSpreadMs };
   }
 
   /**
    * Sleeps until the gate's cooldown is over. Each waiter adds its own share of the jitter window,
    * so agents held back by one rate limit don't all resume in one burst. Resolves false if `signal` fires.
    */
-  async #waitOutCooldown(gate: ProviderGate, signal?: { onAbort?: () => void }): Promise<boolean> {
-    while (gate.cooldownUntil > Date.now()) {
-      const wait = gate.cooldownUntil - Date.now() + Math.random() * gate.cooldownSpreadMs;
+  async #waitOutCooldown(provider: string, gate: ProviderGate, signal?: { onAbort?: () => void }): Promise<boolean> {
+    for (;;) {
+      if (this.#stopping) throw new HostShutdownError();
+      const { until, spread } = this.#cooldown(provider, gate);
+      const remaining = until - Date.now();
+      if (remaining <= 0) return true;
+      const wait = remaining + Math.random() * spread;
       const finished = await new Promise<boolean>((resolve) => {
         const timer = setTimeout(() => resolve(true), wait);
         if (signal !== undefined) signal.onAbort = () => { clearTimeout(timer); resolve(false); };
       });
       if (!finished) return false;
     }
-    return true;
   }
 
   /** For a queued message: waits out the agent's provider cooldown. False when stop_agent dropped the message meanwhile. */
@@ -2576,11 +2960,11 @@ export class Supervisor {
     const provider = providerOf(record.backend, record.model);
     if (provider === undefined) return true;
     const gate = this.#gate(provider);
-    if (gate.cooldownUntil <= Date.now()) return true;
+    if (this.#cooldown(provider, gate).until <= Date.now()) return true;
     const signal: { onAbort?: () => void } = {};
     record.abortCooldownWait = () => signal.onAbort?.();
     try {
-      return await this.#waitOutCooldown(gate, signal);
+      return await this.#waitOutCooldown(provider, gate, signal);
     } finally {
       delete record.abortCooldownWait;
     }
@@ -2617,13 +3001,14 @@ export class Supervisor {
     const until = Date.now() + seconds * 1000 * 0.8;
     gate.cooldownUntil = Math.max(gate.cooldownUntil, until);
     gate.cooldownSpreadMs = seconds * 1000 * 0.4;
+    this.#shared?.admission.state.setCooldown(provider, gate.cooldownUntil, gate.cooldownSpreadMs);
   }
 
   /** Provider gates for list_models: slots come from the shared capacity guard, plus cooldown and failure counts. */
   providersView(): Readonly<Record<string, unknown>> {
     const limits = this.#registry.providerLimits();
     const names = new Set([...Object.keys(limits), ...this.#providers.keys()]);
-    const pools = this.#capacity.poolViews();
+    const pools = this.#shared?.admission.state.counts().pools ?? this.#capacity.poolViews();
     const view: Record<string, unknown> = {};
     for (const provider of [...names].sort()) {
       const gate = this.#providers.get(provider);

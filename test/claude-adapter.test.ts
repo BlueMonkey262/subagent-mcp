@@ -89,7 +89,7 @@ test("buildClaudeArguments is explicit, safe, resumable, and maps static rules",
   assert.ok(args.includes("claude-model"));
   assert.ok(args.includes("--resume=session-id"));
   assert.ok(args.includes("system; $(not-a-shell)"));
-  assert.deepEqual(args.slice(args.indexOf("--allowedTools") + 1, args.indexOf("--disallowedTools")), permission.allow);
+  assert.ok(!args.includes("--allowedTools"));
   assert.deepEqual(args.slice(args.indexOf("--disallowedTools") + 1), permission.deny);
   assert.ok(!args.includes("--no-session-persistence"));
   assert.ok(!args.includes("--effort"));

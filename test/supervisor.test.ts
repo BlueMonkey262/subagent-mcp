@@ -654,11 +654,13 @@ test("sendMessage queues while an agent is busy and delivers it once the current
   assert.equal(queuedResult["queued"], true);
   assert.equal(supervisor.listAgents().find((a) => a["agent_id"] === agentId)?.["queued"], true);
 
-  // A second queue attempt while one is already waiting is rejected rather than dropped.
-  await assert.rejects(
-    supervisor.sendMessage({ agent: agentId, prompt: "a third thing", run_in_background: true }),
-    /already has a message queued/,
-  );
+  const background = { agent: agentId, run_in_background: true };
+  await supervisor.sendMessage({ ...background, prompt: "a third thing", timeout: 123 });
+  await assert.rejects(supervisor.sendMessage({ ...background, prompt: "other", codexThread: "another-thread" }),
+    /another notification thread/);
+  await supervisor.sendMessage({ ...background, replace_queued: true, prompt: "revised" });
+  const revised = await supervisor.sendMessage({ ...background, prompt: "and this" });
+  assert.notEqual(revised.timeout_seconds, 123);
 
   // The follow-up turn (triggered automatically by the queued message) completes on its own.
   adapter.queueScript([
@@ -677,7 +679,8 @@ test("sendMessage queues while an agent is busy and delivers it once the current
   adapter.emit(agentId, "turn.completed", { turnId: "original-turn", status: "completed" });
 
   await waitUntil(() => adapter.resumeRequests.length === 1);
-  assert.equal(adapter.resumeRequests[0]?.prompt, "actually also do this");
+  assert.equal(adapter.resumeRequests[0]?.prompt, "revised\n\nand this");
+  await assert.rejects(supervisor.sendMessage({ ...background, replace_queued: true, prompt: "late" }), /No queued/);
 
   await waitUntil(() => supervisor.listAgents().some((a) => a["agent_id"] === agentId && a["state"] === "completed"));
   const final = supervisor.listAgents().find((a) => a["agent_id"] === agentId);
@@ -892,12 +895,29 @@ test("caps tool responses without truncating the persisted result", async () => 
 
   const full = supervisor.getAgentResult(agentId) as Record<string, unknown>;
   assert.equal(full["result"], long);
-  assert.equal((full["selected_result"] as Record<string, unknown>)["result"], long);
+  assert.equal(full["selected_result"], undefined);
 
   complete();
   const resumed = await supervisor.sendMessage({ agent: agentId, prompt: "again", max_result_chars: 5 });
   assert.equal(resumed["result"], "xxxxx\n[truncated 4005 characters]");
   assert.equal(resumed["result_truncated"], true);
+});
+
+test("queueing during an active Codex resume does not inherit the idle warning", async () => {
+  const adapter = new FakeAdapter("codex");
+  const supervisor = new Supervisor({
+    registry: testRegistry([codexAgentConfig()]), adapters: new AdapterRegistry([adapter]), cwd: "/work",
+  });
+  const agent = String((await supervisor.spawnAgent({
+    agent: "general", prompt: "start", description: "queue", run_in_background: true,
+  })).agent_id);
+  adapter.emit(agent, "turn.completed", { turnId: "initial", status: "completed" });
+  await waitUntil(() => supervisor.listAgents().some(a => a.state === "completed"));
+  const resume = await supervisor.sendMessage({ agent, prompt: "resume", run_in_background: true });
+  assert.match(String(resume.warning), /idle/);
+  const queued = await supervisor.sendMessage({ agent, prompt: "follow-up", run_in_background: true });
+  assert.equal(queued.queued, true);
+  assert.equal(queued.warning, undefined);
 });
 
 test("a Codex resume past the idle limit is refused unless the caller opts in", async () => {
@@ -1577,4 +1597,23 @@ test("a non-fatal error the turn recovers from is dropped on success; one that p
   assert.equal(await run({ code: "OPENCODE_RATE_LIMITED" }, "completed"), undefined, "a retried rate limit is not the outcome");
   assert.equal(await run({ code: "ANTIGRAVITY_PERMISSION_DENIED", persists: true }, "completed"), "ANTIGRAVITY_PERMISSION_DENIED");
   assert.equal(await run({ code: "OPENCODE_PROVIDER_ERROR" }, "failed"), "OPENCODE_PROVIDER_ERROR");
+});
+
+test("a cold resume cannot delegate past a stricter saved permission ceiling", async () => {
+  const adapter = new FakeAdapter("codex");
+  const registry = testRegistry([codexAgentConfig()]);
+  const original = new Supervisor({ registry, adapters: new AdapterRegistry([adapter]), cwd: "/work" });
+  const request = { agent: "general", prompt: "work", description: "fixture", run_in_background: true };
+  const id = String((await original.spawnAgent(request)).agent_id);
+  const snapshot = original.exportSnapshot()[0]!;
+  const restored = new FakeAdapter("codex");
+  restored.seed(id);
+  const supervisor = new Supervisor({ registry, adapters: new AdapterRegistry([restored]), cwd: "/work" });
+  supervisor.restore([{ ...snapshot, meta: { ...snapshot.meta!, permissionCeiling: { ...permission, deny: ["Bash"] } } }]);
+  await supervisor.sendMessage({ agent: id, prompt: "resume", run_in_background: true, allow_expensive_resume: true });
+  assert.deepEqual(restored.resumeRequests[0]?.permission.deny, ["Bash"]);
+  await assert.rejects(supervisor.spawnAgent({ ...request, parentId: id }), /same eligible/);
+  assert.equal(restored.spawnRequests.length, 0);
+  await supervisor.stopAgent(id);
+  await original.stopAgent(id);
 });

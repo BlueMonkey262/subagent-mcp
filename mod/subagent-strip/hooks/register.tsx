@@ -1,6 +1,6 @@
 import type { Register } from 'claude-code'
 
-import { type Row, type Snapshot, snapshotOf, transitions } from './notes'
+import { type Row, type Snapshot, snapshotOf, transitions, checkpoint, previousPoll } from './notes'
 import { declarePanelCommand, registerPanel } from './panel'
 
 const LIVE = ['starting', 'running', 'needs_approval']
@@ -40,6 +40,8 @@ export const register: Register = (on, options) => {
     let dashboard = true
     let retryAt = 0
     let last: Snapshot | undefined
+    let sessionFile: string | undefined
+    let polling = false
 
     const schedule = (ms: number) => {
       timer?.cancel()
@@ -75,12 +77,21 @@ export const register: Register = (on, options) => {
     // With no subagent-mcp server connected (no config, or it is down) the mod goes dormant:
     // it clears the live file and probes once a minute, waking as soon as the server answers.
     const poll = async () => {
+      if (polling) return
+      polling = true
       try {
+        const file = await out()
+        if (sessionFile !== file) {
+          sessionFile = file
+          revision = undefined
+          last = previousPoll(await $.fs.read(file).catch(() => ''), e.cwd)
+        }
         const now = await read()
+        if (file !== await out()) return
         if (toasts) for (const note of transitions(last, now)) $.ui.toast(note, { timeoutMs: 8000 })
         last = now
         const agents = now.agents.filter(a => LIVE.includes(String(a['state'])))
-        await $.fs.write(await out(), JSON.stringify({ at: Date.now(), agents }))
+        await $.fs.write(file, JSON.stringify({ at: Date.now(), project: e.cwd, agents, checkpoint: checkpoint(now) }))
         failures = 0
         if (dormant) {
           dormant = false
@@ -91,9 +102,12 @@ export const register: Register = (on, options) => {
         revision = undefined
         if (!dormant && failures >= FAILURES_BEFORE_DORMANT) {
           dormant = true
-          await $.fs.write(await out(), JSON.stringify({ at: Date.now(), agents: [] })).catch(() => undefined)
+          // Keep the last successful checkpoint during an outage. The renderer ages
+          // out stale rows on its own, and a reconnect can still reconcile completions.
           schedule(DORMANT_MS)
         }
+      } finally {
+        polling = false
       }
     }
 

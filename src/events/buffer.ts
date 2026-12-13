@@ -85,6 +85,31 @@ export class EventBuffer {
     return stored;
   }
 
+  checkpoint(): { version: 1; events: AgentEvent[]; last: [string, number][]; next: number } {
+    const events = [...this.#events.values()].flat().sort((a, b) => a.sequence - b.sequence).slice(-10_000);
+    return { version: 1, events, last: [...this.#lastSequence], next: this.#nextSequence };
+  }
+
+  restore(checkpoint: ReturnType<EventBuffer["checkpoint"]>): void {
+    if (checkpoint.version !== 1 || !Number.isSafeInteger(checkpoint.next) || checkpoint.next < 1
+        || !Array.isArray(checkpoint.events) || !Array.isArray(checkpoint.last)) throw new Error("Unsupported event checkpoint");
+    for (const [id, sequence] of checkpoint.last) {
+      if (typeof id !== "string" || !Number.isSafeInteger(sequence) || sequence < 1 || sequence >= checkpoint.next) {
+        throw new Error("Invalid event checkpoint cursor");
+      }
+      this.#lastSequence.set(id, sequence);
+    }
+    for (const event of checkpoint.events) {
+      if (!Number.isSafeInteger(event.sequence) || event.sequence > (this.#lastSequence.get(event.agentId) ?? 0)) {
+        throw new Error("Invalid event checkpoint sequence");
+      }
+      const events = this.#events.get(event.agentId) ?? [];
+      events.push(event);
+      this.#events.set(event.agentId, events);
+    }
+    this.#nextSequence = checkpoint.next;
+  }
+
   /**
    * `limit`, when given, caps how many events are returned (earliest-first after `since`),
    * applied after `options.types` filtering and `options.coalesce` merging. `nextSequence`

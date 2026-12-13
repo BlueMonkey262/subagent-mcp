@@ -1,3 +1,4 @@
+import { hostCredential } from "../src/host.js";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
@@ -37,6 +38,36 @@ function daemonOptions(cwd: string): {
     modelsFile: join(agentsDirectory, "models.yaml"),
     scriptPath: serverPath,
   };
+}
+
+async function startStandalone(cwd: string): Promise<HostClient> {
+  const options = daemonOptions(cwd);
+  const child = spawn(process.execPath, [options.scriptPath], {
+    cwd,
+    stdio: "ignore",
+    detached: true,
+    env: {
+      ...process.env,
+      SUBAGENT_MCP_HOST: "1",
+      SUBAGENT_MCP_AGENTS_DIR: options.agentsDirectory,
+      SUBAGENT_MCP_MODELS_FILE: options.modelsFile,
+    },
+  });
+  child.unref();
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline && child.exitCode === null) {
+    const client = await HostClient.connect(hostPaths(cwd).socketPath, 100).catch(() => undefined);
+    if (client) {
+      try {
+        const hello = await client.call("hello", undefined, 500) as { pid: number };
+        assert.equal(hello.pid, child.pid);
+        return client;
+      } catch { client.close(); }
+    }
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  child.kill("SIGTERM");
+  throw new Error("Standalone host fixture did not start");
 }
 
 async function waitForChild(child: ChildProcess, timeoutMs = 5_000): Promise<number | null> {
@@ -101,7 +132,7 @@ async function stopDaemon(cwd: string): Promise<void> {
   const paths = hostPaths(cwd);
   const client = await HostClient.connect(paths.socketPath, 300).catch(() => undefined);
   if (client !== undefined) {
-    await client.call("shutdown").catch(() => undefined);
+    await client.call("shutdown", { force: true }).catch(() => undefined);
     client.close();
   }
   const killIfOther = async (pid: number): Promise<void> => {
@@ -262,22 +293,21 @@ test("a second host process backs off without disturbing the first", { timeout: 
   }
 });
 
-test("an older host shutdown preserves a newer host socket and lock", { timeout: 20_000 }, async () => {
+test("an older standalone host shutdown preserves a newer host socket and lock", { timeout: 20_000 }, async () => {
   const cwd = await mkdtemp(join(tmpdir(), "subagent-host-ownership-"));
-  const options = daemonOptions(cwd);
   const paths = hostPaths(cwd);
   let older: HostClient | undefined;
   let newer: HostClient | undefined;
   let fresh: HostClient | undefined;
   try {
-    older = await connectHost(options);
+    older = await startStandalone(cwd);
     const oldHello = await older.call("hello") as { pid: number };
 
     await rm(paths.socketPath, { force: true });
     await rm(paths.lockPath, { recursive: true, force: true });
     await rm(paths.pidPath, { force: true });
 
-    newer = await connectHost(options);
+    newer = await startStandalone(cwd);
     const newHello = await newer.call("hello") as { pid: number };
     assert.notEqual(newHello.pid, oldHello.pid);
 
@@ -389,7 +419,7 @@ test("a timed-out ping write drops the stalled session and requeues the ping", {
   let late: HostClient | undefined;
   try {
     await healthy.call("attach_session");
-    raw.write(`${JSON.stringify({ id: 1, method: "attach_session" })}\n`);
+    raw.write(`${JSON.stringify({ id: 1, token: await hostCredential(paths.socketPath, "owner"), method: "attach_session" })}\n`);
     await waitUntil(() => endpoint.attached === 2);
     // Stop reading so a multi-megabyte ping cannot finish writing within the timeout.
     raw.pause();
@@ -471,13 +501,13 @@ test("hostDisposition: replace only an older, idle host no other session uses; n
   assert.match(buildInfo().build, /^[0-9a-f]{16}$|^unknown$/);
 });
 
-test("reconnecting replaces an idle host on an older build", { timeout: 20_000 }, async () => {
+test("reconnecting migrates an idle standalone host to the router", { timeout: 20_000 }, async () => {
   const cwd = await mkdtemp(join(tmpdir(), "subagent-host-rebuild-"));
   const options = daemonOptions(cwd);
   await mkdir(options.agentsDirectory, { recursive: true });
   try {
     const before = await withBuildEnv(buildEnv("build-a", 1_000), async () => {
-      const client = await connectHost(options);
+      const client = await startStandalone(cwd);
       const hello = await client.call("hello") as { pid: number; build: string; clients: number };
       client.close();
       return hello;
@@ -505,7 +535,7 @@ test("a host another session is using is kept, and restart_host refuses without 
   let sessionA: HostClient | undefined;
   const sessionB = new HostSession(options);
   try {
-    sessionA = await withBuildEnv(buildEnv("build-a", 1_000), () => connectHost(options));
+    sessionA = await withBuildEnv(buildEnv("build-a", 1_000), () => startStandalone(cwd));
     const first = await sessionA.call("hello") as { pid: number };
     await withBuildEnv({ ...buildEnv("build-b", 2_000), SUBAGENT_MCP_DISK_BUILD_ID: "build-b" }, async () => {
       await sessionB.connect();
@@ -530,7 +560,7 @@ test("a host newer than the connecting proxy is never downgraded", { timeout: 20
   await mkdir(options.agentsDirectory, { recursive: true });
   try {
     const newer = await withBuildEnv(buildEnv("build-new", 2_000), async () => {
-      const client = await connectHost(options);
+      const client = await startStandalone(cwd);
       const hello = await client.call("hello") as { pid: number };
       client.close();
       return hello;
@@ -772,7 +802,14 @@ test("the MCP server lists the catalog, forwards calls, and reports bad argument
   const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
   const { TOOL_CATALOG } = await import("../src/tool-catalog.js");
   const client = new Client({ name: "test", version: "0" });
-  const transport = new StdioClientTransport({ command: process.execPath, args: [serverPath], cwd, env: { ...process.env, SUBAGENT_MCP_UPDATE_CHECK: "0" } as Record<string, string> });
+  const env = {
+    ...process.env,
+    SUBAGENT_MCP_UPDATE_CHECK: "0",
+    SUBAGENT_MCP_AGENTS_DIR: daemonOptions(cwd).agentsDirectory,
+    SUBAGENT_MCP_MODELS_FILE: daemonOptions(cwd).modelsFile,
+  } as Record<string, string>;
+  for (const flag of ["HOST", "ROUTER", "STARTER_PID", "DEPTH", "CHILD_TOKEN", "PARENT_SOCKET"]) delete env[`SUBAGENT_MCP_${flag}`];
+  const transport = new StdioClientTransport({ command: process.execPath, args: [serverPath], cwd, env });
   try {
     await client.connect(transport);
     const listed = await client.listTools();
@@ -1110,7 +1147,7 @@ test("shutdown waits for an in-flight settle before writing the final snapshot",
   process.env.SUBAGENT_TEST_PING_ID = pingId;
   let client: HostClient | undefined;
   try {
-    client = await connectHost(daemonOptions(cwd));
+    client = await startStandalone(cwd);
     const hello = await client.call("hello") as { pid: number };
     process.kill(hello.pid, "SIGUSR2");
     // Let the signal handler start the async notifier, which stays in flight for 400ms.
@@ -1157,7 +1194,7 @@ test("shutdown drains pings from agents interrupted by closeAll before the final
   process.env.SUBAGENT_TEST_ORDER_PATH = orderPath;
   let client: HostClient | undefined;
   try {
-    client = await connectHost(daemonOptions(cwd));
+    client = await startStandalone(cwd);
     const hello = await client.call("hello") as { pid: number };
     await client.call("shutdown");
     client.close();
@@ -1204,7 +1241,7 @@ test("shutdown writes the final snapshot before removing the socket, pid, and lo
   process.env.SUBAGENT_TEST_ORDER_PATH = orderPath;
   let client: HostClient | undefined;
   try {
-    client = await connectHost(daemonOptions(cwd));
+    client = await startStandalone(cwd);
     const hello = await client.call("hello") as { pid: number };
     await client.call("shutdown");
     client.close();
@@ -1220,5 +1257,107 @@ test("shutdown writes the final snapshot before removing the socket, pid, and lo
     client?.close();
     await stopDaemon(cwd);
     await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test("socket rejects unknown credentials and separates observer, delegate and approver", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "host-roles-"));
+  const supervisor = new Supervisor({ registry: registry(), adapters: new AdapterRegistry([new FakeAdapter("codex")]), cwd });
+  const { socketPath } = hostPaths(cwd);
+  const server = await serveHost({ socketPath, supervisor });
+  try {
+    const invalid = await HostClient.connect(socketPath, 1000, "owner", "invalid");
+    await assert.rejects(invalid.call("hello"), /authorization denied/);
+    invalid.close();
+    for (const role of ["observe", "approve", "delegate"] as const) {
+      const client = await HostClient.connect(socketPath, 1000, role);
+      await client.call("hello");
+      await assert.rejects(client.call("shutdown"), /authorization denied/);
+      if (role !== "delegate") await assert.rejects(client.call("spawn_agent"), /authorization denied/);
+      if (role !== "approve") await assert.rejects(client.call("resolve_approval"), /authorization denied/);
+      client.close();
+    }
+  } finally { await server.close(); }
+});
+
+test("shared host binds nesting and descendant limits to the authenticated parent", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "host-lineage-"));
+  const adapter = new FakeAdapter("codex");
+  const base = registry();
+  const { model: _pinned, ...general } = base.getAgent("general");
+  const agents = new ConfigRegistry([general, {
+    ...base.getAgent("general"), name: "privileged", permission: { ...permission, default: "allow" },
+  }, {
+    ...base.getAgent("general"), name: "restricted", permission: { ...permission, default: "deny" },
+  }], { ...base.roster, codex: [...base.roster.codex, { name: "alternate" }] });
+  const supervisor = new Supervisor({ registry: agents, adapters: new AdapterRegistry([adapter]), cwd });
+  const { socketPath } = hostPaths(cwd);
+  const server = await serveHost({ socketPath, supervisor });
+  const clients: HostClient[] = [];
+  const connect = async (index: number) => {
+    const token = adapter.spawnRequests[index]!.env.SUBAGENT_MCP_CHILD_TOKEN!;
+    assert.ok(token);
+    const client = await HostClient.connect(socketPath, 1000, "delegate", token);
+    clients.push(client);
+    return client;
+  };
+  try {
+    const request = { agent: "general", model: "fake-model", prompt: "work", description: "test", run_in_background: true };
+    const root = await supervisor.spawnAgent(request);
+    const parent = await connect(0);
+    await assert.rejects(parent.call("spawn_agent", { ...request, model: "alternate" }), /same eligible/);
+    await assert.rejects(parent.call("spawn_agent", { ...request, name: root.agent_id }), /already in use/);
+    await assert.rejects(parent.call("spawn_agent", { ...request, agent: "privileged" }), /same eligible/);
+    const child = await parent.call("spawn_agent", request) as { agent_id: string };
+    const nested = await connect(1);
+    const grandchild = await nested.call("spawn_agent", request) as { agent_id: string };
+    assert.deepEqual(adapter.spawnRequests.map(r => r.env.SUBAGENT_MCP_DEPTH), ["1", "2", "3"]);
+    await assert.rejects((await connect(2)).call("spawn_agent", request), /nesting depth/);
+    await assert.rejects(parent.call("get_agent_result", { agent: root.agent_id }), /authorization denied/);
+    await assert.rejects(parent.call("resolve_approval"), /authorization denied/);
+    await parent.call("get_agent_result", { agent: child.agent_id });
+    await supervisor.stopAgent(grandchild.agent_id);
+    await supervisor.stopAgent(child.agent_id);
+    for (let i = 0; i < 10; i++) {
+      const result = await parent.call("spawn_agent", request) as { agent_id: string };
+      await supervisor.stopAgent(result.agent_id);
+    }
+    await assert.rejects(parent.call("spawn_agent", request), /12 descendants/);
+    await supervisor.stopAgent(String(root.agent_id));
+    await assert.rejects(parent.call("spawn_agent", request), /authorization denied/);
+    await supervisor.spawnAgent({ ...request, agent: "restricted" });
+    const restricted = await connect(adapter.spawnRequests.length - 1);
+    await assert.rejects(restricted.call("spawn_agent", { ...request, agent: "restricted" }), /same eligible/);
+    assert.ok(!JSON.stringify(supervisor.exportSnapshot()).includes(adapter.spawnRequests[0]!.env.SUBAGENT_MCP_CHILD_TOKEN!));
+  } finally {
+    for (const client of clients) client.close();
+    await server.close();
+  }
+});
+
+test("nested clients with no parent credentials expose no unusable tools", async () => {
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
+  const client = new Client({ name: "nested-test", version: "0" });
+  try {
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [serverPath], env: { SUBAGENT_MCP_DEPTH: "3" } }));
+    assert.deepEqual((await client.listTools()).tools, []);
+  } finally { await client.close(); }
+});
+
+test("foreground children count once between publication and settlement", async () => {
+  const adapter = new FakeAdapter("codex");
+  const supervisor = new Supervisor({ registry: registry(), adapters: new AdapterRegistry([adapter]), cwd: "/tmp", maxConcurrent: 20 });
+  const request = { agent: "general", prompt: "work", description: "test" };
+  const root = await supervisor.spawnAgent({ ...request, run_in_background: true });
+  const parentId = String(root.agent_id);
+  const foreground = Promise.all(Array.from({ length: 6 }, () => supervisor.spawnAgent({ ...request, parentId })));
+  await waitUntil(() => supervisor.listAgents().length === 7);
+  try {
+    for (let i = 0; i < 6; i++) await supervisor.spawnAgent({ ...request, parentId, run_in_background: true });
+    await assert.rejects(supervisor.spawnAgent({ ...request, parentId }), /12 descendants/);
+  } finally {
+    await supervisor.stopAgents(supervisor.listAgents().map(a => String(a.agent_id)));
+    await foreground;
   }
 });

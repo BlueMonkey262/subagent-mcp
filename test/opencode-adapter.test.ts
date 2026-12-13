@@ -158,13 +158,13 @@ test("v2: creates a session scoped to the directory, authenticates with Basic, s
   const baseUrl = await fake.listen();
   const adapter = new OpenCodeAdapter({ baseUrl, protocol: "v2", password: PASSWORD, ...fast });
   try {
-    const turn = await adapter.spawn(request({ cwd: "/work/project", model: "openrouter/nvidia/nemotron:free" }));
+    const turn = await adapter.spawn(request({ systemPrompt: "brief report", cwd: "/work/project", model: "openrouter/nvidia/nemotron:free" }));
     assert.equal(turn.agentId, "ses_fake1");
 
     const create = fake.calls.find((call) => call.path === "/api/session");
     assert.deepEqual(create?.body, { location: { directory: "/work/project" }, model: { providerID: "openrouter", id: "nvidia/nemotron:free" } });
     assert.ok(fake.calls.every((call) => call.authorization === BASIC), "every call carries the Basic credentials");
-    assert.ok(fake.calls.some((call) => call.path === "/api/session/ses_fake1/prompt" && (call.body as { text: string }).text === "say hi"));
+    assert.ok(fake.calls.some((call) => call.path === "/api/session/ses_fake1/prompt" && /brief report[\s\S]*say hi/.test((call.body as { text: string }).text)));
     assert.ok(!fake.calls.some((call) => call.path.endsWith("/model")), "no model switch for the model the session was created with");
 
     // The server answers: a tool call that finishes, then text, then idle.
@@ -249,6 +249,25 @@ test("v2: a failed idle with no error still emits OPENCODE_TURN_FAILED before tu
     });
     const done = await nextEventWithin(events, "turn.completed");
     assert.equal((done.data as { status: string }).status, "failed");
+  } finally {
+    await adapter.closeAll();
+    fake.close();
+  }
+});
+
+test("v2: incompatible provider history names the model and preserves the rejected field", async () => {
+  const fake = new FakeV2();
+  const baseUrl = await fake.listen();
+  const adapter = new OpenCodeAdapter({ baseUrl, protocol: "v2", password: PASSWORD, ...fast });
+  try {
+    const turn = await adapter.spawn({ ...request(), model: "opencode-go/iceman-contributor-free" });
+    const events = adapter.events(turn.agentId)[Symbol.asyncIterator]();
+    fake.push({ id: "err", type: "error", time: { created: Date.now() }, error: {
+      type: "provider.api", message: "messages[2].reasoning_details: cannot preserve this message field across protocols",
+    } });
+    const error = (await nextEvent(events, "error")).data as { code: string; message: string };
+    assert.equal(error.code, "OPENCODE_PROTOCOL_INCOMPATIBLE");
+    assert.match(error.message, /iceman-contributor-free.*another model.*reasoning_details/);
   } finally {
     await adapter.closeAll();
     fake.close();

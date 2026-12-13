@@ -1,9 +1,10 @@
 import { open, stat } from "node:fs/promises";
 
 import { HostClient, hostPaths } from "./host.js";
+import { lanePaths, readManifest } from "./generation-layout.js";
 
 /**
- * One line of `.subagents/memory/sessions.json.results.jsonl`: a turn that settled. The file is
+ * One line of `<state>/sessions.json.results.jsonl`: a turn that settled. The file is
  * append-only; a turn can appear more than once (a provisional entry on a fatal error, then the
  * complete one), and the last line for an `agent_id` and `turn` wins. Fields are only ever added.
  */
@@ -73,31 +74,60 @@ export interface FollowOptions {
  */
 export async function* readResults(path: string, options: FollowOptions = {}): AsyncGenerator<ResultEntry> {
   const pollMs = options.pollMs ?? 500;
-  let offset = options.fromStart === true ? 0 : await size(path);
-  let partial = "";
+  const cursor = { offset: options.fromStart === true ? 0 : await size(path), partial: "" };
   for (;;) {
     if (options.signal?.aborted) return;
-    const end = await size(path);
-    if (end < offset) { offset = 0; partial = ""; } // truncated or replaced: start over
-    if (end > offset) {
-      const handle = await open(path, "r");
-      try {
-        const buffer = Buffer.alloc(end - offset);
-        const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset);
-        offset += bytesRead;
-        partial += buffer.subarray(0, bytesRead).toString("utf8");
-      } finally {
-        await handle.close();
-      }
-      const lines = partial.split("\n");
-      partial = lines.pop() ?? "";
-      for (const line of lines) {
-        const entry = parseResultLine(line);
-        if (entry !== undefined) yield entry;
-      }
-    }
+    yield* await readAvailable(path, cursor);
     if (options.follow !== true) return;
     await sleep(pollMs, options.signal);
+  }
+}
+
+interface LogCursor { offset: number; partial: string }
+
+async function readAvailable(path: string, cursor: LogCursor): Promise<ResultEntry[]> {
+  const end = await size(path);
+  if (end < cursor.offset) { cursor.offset = 0; cursor.partial = ""; }
+  if (end === cursor.offset) return [];
+  const handle = await open(path, "r");
+  try {
+    const buffer = Buffer.alloc(end - cursor.offset);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, cursor.offset);
+    cursor.offset += bytesRead;
+    cursor.partial += buffer.subarray(0, bytesRead).toString("utf8");
+  } finally {
+    await handle.close();
+  }
+  const lines = cursor.partial.split("\n");
+  cursor.partial = lines.pop() ?? "";
+  return lines.flatMap(line => {
+    const entry = parseResultLine(line);
+    return entry ? [entry] : [];
+  });
+}
+
+/** Follow each committed lane's append-only log, including lanes added while watching. */
+export async function* readProjectResults(cwd: string, options: FollowOptions = {}): AsyncGenerator<ResultEntry> {
+  const paths = hostPaths(cwd);
+  const logs = new Map<string, LogCursor>();
+  let initial = true;
+  for (;;) {
+    if (options.signal?.aborted) return;
+    const lanes = readManifest(paths)?.lanes ?? [{ id: "base" }];
+    const entries: ResultEntry[] = [];
+    for (const lane of lanes) {
+      const path = lanePaths(paths, lane.id).snapshotPath + ".results.jsonl";
+      let cursor = logs.get(path);
+      if (!cursor) {
+        cursor = { offset: initial && options.fromStart !== true ? await size(path) : 0, partial: "" };
+        logs.set(path, cursor);
+      }
+      entries.push(...await readAvailable(path, cursor));
+    }
+    yield* entries.sort((left, right) => (left.finished_at ?? "").localeCompare(right.finished_at ?? ""));
+    if (options.follow !== true) return;
+    initial = false;
+    await sleep(options.pollMs ?? 500, options.signal);
   }
 }
 
@@ -251,7 +281,7 @@ function report(options: WaitOptions, agents: readonly Readonly<Record<string, u
 /** No host is running, so nothing is: each agent's last logged turn is its final state. */
 async function fromLog(options: WaitOptions): Promise<number> {
   const last = new Map<string, ResultEntry>();
-  for await (const entry of readResults(resultsLogPath(options.cwd), { fromStart: true })) {
+  for await (const entry of readProjectResults(options.cwd, { fromStart: true })) {
     last.set(entry.agent_id, entry);
     if (entry.name !== undefined) last.set(entry.name, entry);
   }
@@ -266,5 +296,5 @@ async function fromLog(options: WaitOptions): Promise<number> {
 }
 
 async function connectExisting(cwd: string): Promise<WaitHost | undefined> {
-  return HostClient.connect(hostPaths(cwd).socketPath, 1_000).catch(() => undefined);
+  return HostClient.connect(hostPaths(cwd).socketPath, 1_000, "observe").catch(() => undefined);
 }

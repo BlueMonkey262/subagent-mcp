@@ -1,3 +1,4 @@
+import { backendEnvironment } from "../environment.js";
 import { randomUUID } from "node:crypto";
 import { spawn as nodeSpawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -203,7 +204,7 @@ export class VibeCliAdapter implements BackendAdapter {
     }
     const child = this.#spawnProcess(this.#options.executable, [...(this.#options.executableArgs ?? []), ...args], {
       cwd: request.cwd,
-      env: { ...process.env, ...this.#options.env, ...request.env },
+      env: backendEnvironment("vibe", this.#options.env, request.env),
       shell: false,
       windowsHide: true,
       // Own process group, so a stop that Vibe does not honor can still reap its app-server and tools.

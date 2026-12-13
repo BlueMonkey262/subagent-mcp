@@ -64,6 +64,8 @@ export const TOOL_CATALOG: readonly ToolDefinition[] = [
       run_in_background: z.boolean().optional().describe("Return immediately instead of blocking to completion"),
       isolation: z.enum(['none','worktree']).optional().describe('Managed Git worktree; does not enforce filesystem confinement. Starts from committed HEAD.'),
       group_id: z.string().optional(),
+      dependency_max_chars: z.number().int().min(512).max(100000).optional().describe("Aggregate prerequisite context budget, default 12000 characters"),
+      dependency_fields: z.array(z.string()).min(1).optional().describe("Include only these top-level fields of structured prerequisites"),
       depends_on: z.array(z.string()).min(1).optional().describe('Existing agent IDs/names; pins their current turns and queues until successful'),
       start_at: z.iso.datetime().optional().describe(
         "ISO datetime at which a queued spawn may start. Mutually exclusive with delay_seconds; must be in the " +
@@ -96,7 +98,7 @@ export const TOOL_CATALOG: readonly ToolDefinition[] = [
       "`wait_expired: true` and leaves the turn running. Codex resumes replay the whole thread with no prompt cache: " +
       "the result includes a warning, and a resume after a long idle (default 30 minutes, codexResumeIdleSeconds in " +
       "models.yaml) is refused unless allow_expensive_resume is true. `timeout` is the turn cap in seconds and is " +
-      "echoed as timeout_seconds. If the agent is still mid-turn, this queues the message (one slot) for delivery " +
+      "echoed as timeout_seconds. If the agent is still mid-turn, messages append to one follow-up prompt for delivery " +
       "the moment the current turn ends — call list_agents/get_agent_events if you need to know when it lands. " +
       "`notify` changes the completion ping policy for this and later turns (`always`, `on_failure`, `never`); " +
       "needs_approval always pings. Results are capped at 4000 characters by default; set `max_result_chars` to " +
@@ -104,6 +106,9 @@ export const TOOL_CATALOG: readonly ToolDefinition[] = [
     inputSchema: {
       agent: z.string().describe("Agent ID or name"),
       prompt: z.string(),
+      replace_queued: z.boolean().optional().describe(
+        "Replace the entire pending prompt and its turn options. Fails if delivery already started or nothing is queued.",
+      ),
       notify: z.enum(['always', 'on_failure', 'never']).optional().describe(
         "Completion ping policy for this and later turns: always (default), on_failure, or never. " +
         "needs_approval always pings.",
@@ -166,9 +171,9 @@ export const TOOL_CATALOG: readonly ToolDefinition[] = [
   },
   {
     name: "get_agent_result",
-    description: 'Retrieve persisted results and paginated turn history after reconnect or resume',
-    inputSchema: { agent: z.string(), turn: z.number().int().positive().optional(), offset: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(100).optional() },
-    format: "pretty",
+    description: 'Retrieve one result (latest by default) and paginated turn metadata. Set raw for text or full_history for complete turns.',
+    inputSchema: { agent: z.string(), raw: z.boolean().optional(), full_history: z.boolean().optional(), turn: z.number().int().positive().optional(), offset: z.number().int().min(0).optional(), limit: z.number().int().min(1).max(100).optional() },
+    format: "compact",
   },
   {
     name: "get_dashboard",
@@ -221,7 +226,7 @@ export const TOOL_CATALOG: readonly ToolDefinition[] = [
       "returns the agent's next state (completed, another needs_approval, or running).",
     inputSchema: {
       request_id: z.string(),
-      decision: z.enum(["allow", "allow_for_session", "deny"]),
+      decision: z.enum(["allow", "allow_for_session", "deny"]).describe("Session grants cover only identical operations on this agent."),
       message: z.string().optional().describe("Shown to the child when denying"),
     },
     format: "pretty",
@@ -322,17 +327,34 @@ export const TOOL_CATALOG: readonly ToolDefinition[] = [
     format: "compact",
   },
   {
+    name: "host_status",
+    title: "Host status",
+    description: "Show the active, draining and archived host generations, their work counts, and the prepared rollback build.",
+    inputSchema: {},
+    format: "pretty",
+    timeoutMs: 10_000,
+  },
+  {
+    name: "upgrade_host",
+    title: "Upgrade host",
+    description: "Switch new work to a build explicitly prepared by the operator with subagent-mcp host prepare --cwd DIR for this project. Running work keeps its owner. With rollback, switch new work back to the previous build.",
+    inputSchema: {
+      build: z.string().regex(/^[a-f0-9]{64}$/).optional().describe("Prepared build ID"),
+      rollback: z.boolean().optional().describe("Stage the previously active build instead"),
+    },
+    format: "pretty",
+  },
+  {
     name: "restart_host",
     title: "Restart host",
     description:
-      "Restart this project's subagent-mcp host so it runs the subagent-mcp code currently on disk (after a " +
-      "rebuild). Agent records, results and usage are kept, and queued or scheduled (`start_at`/`delay_seconds`) " +
+      "Restart this project's subagent-mcp host. The rolling router keeps the selected build. Use upgrade_host to select a prepared build. " +
+      "Agent records, results and usage are kept, and queued or scheduled (`start_at`/`delay_seconds`) " +
       "tasks persist so a restart is safe for them; the replacement host re-arms their timers and the result " +
       "reports `scheduled_tasks_preserved`. Undelivered pings are kept too. Always refused while any agent is running, waiting " +
       "for a slot, or waiting for approval. Also refused when the host already runs the code on disk, or when " +
       "other Claude Code sessions are connected to it (restarting would disconnect them); ask the user before " +
-      "passing `force: true` to override those two. Reconnecting with `/mcp` already reloads an idle host that no " +
-      "other session uses; use this when a `host_warning` says the host is on an older build. After a restart this " +
+      "passing `force: true` to override those two. After a restart this " +
       "connection lists the new host's tools and tells Claude Code the tool list changed.",
     inputSchema: {
       force: z.boolean().optional().describe("Restart even if the code is unchanged or other sessions are connected"),
@@ -418,7 +440,13 @@ export class ServedCatalog {
         // The host moved on to another build while this fetch ran: that build's refresh decides.
         if (this.#checked !== build) return;
         // A malformed answer is treated like a host without tool_catalog.
-        await this.#serve(isToolList(answer) ? answer.tools : catalogJson(), build, isToolList(answer));
+        const native = isToolList(answer);
+        const tools = native ? [
+          ...answer.tools,
+          ...catalogJson(TOOL_CATALOG.filter(tool => (tool.name === "host_status" || tool.name === "upgrade_host") &&
+            !answer.tools.some(remote => remote.name === tool.name))),
+        ] : catalogJson();
+        await this.#serve(tools, build, native);
       } catch (error) {
         if (this.#checked !== build) return;
         if (/Unknown host method/.test(error instanceof Error ? error.message : String(error))) {

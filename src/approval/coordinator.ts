@@ -2,7 +2,7 @@ import type { BackendAdapter } from "../adapters/adapter.js";
 import type { PermissionConfig } from "../config/schema.js";
 import { ApprovalError } from "../core/errors.js";
 import type { PolicyEvaluation } from "./policy.js";
-import { approvalFingerprint, evaluateApprovalPolicy, sessionRuleForRequest } from "./policy.js";
+import { approvalFingerprint, evaluateApprovalPolicy } from "./policy.js";
 import type { ApprovalDecision, ApprovalRequest, ApprovalResolution, ApprovalState } from "./types.js";
 
 export const APPROVAL_WATCHDOG_MS = 240_000;
@@ -38,6 +38,7 @@ export type RoutedApproval =
 
 export interface ApprovalCoordinatorOptions {
   readonly adapterFor: (request: ApprovalRequest) => BackendAdapter;
+  readonly requestKey?: (request: ApprovalRequest) => string;
   readonly watchdogMs?: number;
   readonly clock?: Clock;
   readonly onWatchdogError?: (error: unknown, request: ApprovalRequest) => void;
@@ -47,14 +48,15 @@ export interface ApprovalCoordinatorOptions {
 export class ApprovalCoordinator {
   readonly #entries = new Map<string, PendingEntry>();
   readonly #sessionAllows = new Map<string, Set<string>>();
-  readonly #sessionRules = new Map<string, Set<string>>();
   readonly #adapterFor: (request: ApprovalRequest) => BackendAdapter;
+  readonly requestKey: (request: ApprovalRequest) => string;
   readonly #watchdogMs: number;
   readonly #clock: Clock;
   readonly #onWatchdogError: ((error: unknown, request: ApprovalRequest) => void) | undefined;
 
   constructor(options: ApprovalCoordinatorOptions) {
     this.#adapterFor = options.adapterFor;
+    this.requestKey = options.requestKey ?? (request => request.requestId);
     this.#watchdogMs = options.watchdogMs ?? APPROVAL_WATCHDOG_MS;
     this.#clock = options.clock ?? systemClock;
     this.#onWatchdogError = options.onWatchdogError;
@@ -71,22 +73,16 @@ export class ApprovalCoordinator {
     return new Set(this.#sessionAllows.get(agentId));
   }
 
-  sessionRules(agentId: string): ReadonlySet<string> {
-    return new Set(this.#sessionRules.get(agentId));
-  }
-
-  async route(request: ApprovalRequest, permission: PermissionConfig, enforceDefault = false): Promise<RoutedApproval> {
+  async route(request: ApprovalRequest, permission: PermissionConfig): Promise<RoutedApproval> {
     const sessionFingerprints = this.#sessionAllows.get(request.agentId);
-    const sessionRules = this.#sessionRules.get(request.agentId);
     const evaluation = evaluateApprovalPolicy(request, permission, {
-      enforceDefault,
       ...(sessionFingerprints === undefined ? {} : { sessionFingerprints }),
-      ...(sessionRules === undefined ? {} : { sessionRules }),
     });
     if (evaluation.decision === "escalate") {
       return { status: "pending", state: this.park(request), evaluation };
     }
-    if (this.#entries.has(request.requestId)) {
+    const key = this.requestKey(request);
+    if (this.#entries.has(key)) {
       throw new ApprovalError(`Approval request ${request.requestId} is already known`, {
         requestId: request.requestId,
       });
@@ -98,7 +94,7 @@ export class ApprovalCoordinator {
       state: { status: "resolving", request, decision },
       settled: false,
     };
-    this.#entries.set(request.requestId, entry);
+    this.#entries.set(key, entry);
     await this.#adapterFor(request).approve(request.agentId, {
       requestId: request.requestId,
       decision,
@@ -116,7 +112,8 @@ export class ApprovalCoordinator {
   }
 
   park(request: ApprovalRequest): ApprovalState {
-    if (this.#entries.has(request.requestId)) {
+    const key = this.requestKey(request);
+    if (this.#entries.has(key)) {
       throw new ApprovalError(`Approval request ${request.requestId} is already known`, {
         requestId: request.requestId,
       });
@@ -130,8 +127,8 @@ export class ApprovalCoordinator {
     const entry: PendingEntry = { state, settled: false, deadlineMs: expiresAtMs };
     // One absolute deadline, armed here and never reset by resolve(): the watchdog stays
     // live through the "resolving" status too, so a hung backend reply cannot park forever.
-    entry.timer = this.#clock.setTimeout(() => void this.#expire(request.requestId), this.#watchdogMs);
-    this.#entries.set(request.requestId, entry);
+    entry.timer = this.#clock.setTimeout(() => void this.#expire(key), this.#watchdogMs);
+    this.#entries.set(key, entry);
     return state;
   }
 
@@ -152,8 +149,8 @@ export class ApprovalCoordinator {
     entry.state = { status: "resolving", request, decision };
 
     const resolution: ApprovalResolution = {
-      requestId,
-      decision,
+      requestId: request.requestId,
+      decision: decision === "allow_for_session" ? "allow" : decision,
       ...(message === undefined ? {} : { message }),
     };
     try {
@@ -168,16 +165,14 @@ export class ApprovalCoordinator {
 
     if (entry.settled) return entry.state; // reconciled by a concurrent watchdog expiry
 
-    if (decision === "allow_for_session") {
+    // Codex file-change requests may carry only paths. Never replay permission
+    // for an unidentified edit or a command whose actual text was unavailable.
+    const repeatable = request.backend !== "codex" ||
+      (request.toolName !== "fileChange" && Boolean(request.command?.trim()));
+    if (decision === "allow_for_session" && repeatable) {
       const fingerprints = this.#sessionAllows.get(request.agentId) ?? new Set<string>();
       fingerprints.add(approvalFingerprint(request));
       this.#sessionAllows.set(request.agentId, fingerprints);
-      const rule = sessionRuleForRequest(request);
-      if (rule !== undefined) {
-        const rules = this.#sessionRules.get(request.agentId) ?? new Set<string>();
-        rules.add(rule);
-        this.#sessionRules.set(request.agentId, rules);
-      }
     }
     if (entry.timer !== undefined) this.#clock.clearTimeout(entry.timer);
     entry.timer = undefined;
@@ -209,7 +204,6 @@ export class ApprovalCoordinator {
 
   clearSession(agentId: string): void {
     this.#sessionAllows.delete(agentId);
-    this.#sessionRules.delete(agentId);
   }
 
   #requirePending(requestId: string): PendingEntry & { state: Extract<ApprovalState, { status: "pending" }> } {
@@ -234,7 +228,7 @@ export class ApprovalCoordinator {
     entry.settled = true;
     try {
       await this.#adapterFor(request).approve(request.agentId, {
-        requestId,
+        requestId: request.requestId,
         decision: "deny",
         message: `Approval watchdog expired after ${this.#watchdogMs}ms`,
       });
