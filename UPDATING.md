@@ -105,6 +105,12 @@ delegation, and previously scheduled work keep their original owner. The dashboa
 show the active build and draining generations. `subagent-mcp events --follow` follows the turn
 logs across the switch.
 
+An unknown build ID returns `BUILD_NOT_PREPARED`. Prepare the build for this project and
+use the ID printed by that command. Rejected IDs leave `last_upgrade_error` unchanged.
+A successful upgrade, rollback or request for the already active build clears that field.
+Restart an idle coordinator to load these status changes. Updated clients also recognize
+missing-build errors from older coordinators.
+
 If a candidate fails readiness, the active generation keeps serving. To switch future work back
 to the previous build, use `subagent-mcp host rollback` or `upgrade_host { rollback: true }`.
 Work started since the upgrade drains on its own generation. A rollback must pass the same

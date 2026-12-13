@@ -145,6 +145,13 @@ test("rolling cutover retains old ownership, globally admits work and reopens a 
       cleanupPid = initial.router_pid;
       const old = initial.generations.find(generation => generation.id === initial.active_generation)!;
       assert.ok(old.pid);
+      await assert.rejects(session.call("upgrade_host", { build: "0".repeat(64) }), {
+        code: "BUILD_NOT_PREPARED", message: /not prepared for this project.*--cwd/,
+      });
+      const unchanged = await status();
+      assert.equal(unchanged.active_generation, initial.active_generation);
+      assert.equal(unchanged.last_upgrade_error, undefined);
+      assert.equal((await board()).host.last_upgrade_error, undefined);
       assert.notEqual(initial.active_build, next, "preparing a build does not activate it");
       await assert.rejects(session.call("shutdown"), /requires an updated front end/);
       assert.equal((await session.call("hello") as { build: string }).build, buildInfo().build);
@@ -204,7 +211,12 @@ test("rolling cutover retains old ownership, globally admits work and reopens a 
 
       await assert.rejects(session.call("upgrade_host", { build: broken }), /generation worker disconnected|ready/i);
       assert.equal((await status()).active_build, next);
-      assert.ok((await status()).last_upgrade_error);
+      const failure = (await status()).last_upgrade_error;
+      assert.ok(failure);
+      await assert.rejects(session.call("upgrade_host", { build: "0".repeat(64) }), /not prepared for this project/);
+      assert.equal((await status()).last_upgrade_error, failure);
+      assert.deepEqual(await session.call("upgrade_host", { build: next }), { upgraded: false, active_build: next });
+      assert.equal((await status()).last_upgrade_error, undefined);
       await approver.call("resolve_approval", { request_id: approval.request_id, decision: "allow_for_session" });
       const finished = await waiting;
       assert.equal(finished.status, "completed");
@@ -421,4 +433,29 @@ test("a failed Claude channel send survives disconnection and a successful retry
     await stopRouter(pid);
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("updated clients translate old coordinator build errors without hiding damaged builds", async t => {
+  const root = await mkdtemp(join(tmpdir(), "legacy-build-"));
+  const path = join(root, "host.sock");
+  const id = "a".repeat(64);
+  let message = `ENOENT: no such file or directory, realpath '/state/builds/${id}'`;
+  const server = createServer(socket => socket.on("data", data => {
+    const request = JSON.parse(data.toString());
+    const status = { last_upgrade_error: message };
+    const reply = request.method === "upgrade_host" ? { error: { code: "ENOENT", message } }
+      : { result: request.method === "get_dashboard" ? { host: status } : status };
+    socket.write(JSON.stringify({ id: request.id, ...reply }) + "\n");
+  }));
+  t.after(async () => { server.close(); await rm(root, { recursive: true, force: true }); });
+  await new Promise<void>((resolve, reject) => server.once("error", reject).listen(path, resolve));
+  const client = await HostClient.connect(path, 2000, "owner", "fixture");
+  try {
+    await assert.rejects(client.call("upgrade_host", { build: id }), /not prepared for this project/);
+    assert.deepEqual(await client.call("host_status"), {});
+    assert.deepEqual(await client.call("get_dashboard"), { host: {} });
+    message = `ENOENT: no such file or directory, realpath '/state/builds/${id}/seal.json'`;
+    assert.deepEqual(await client.call("host_status"), { last_upgrade_error: message });
+    await assert.rejects(client.call("upgrade_host", { build: id }), /seal.json/);
+  } finally { client.close(); }
 });

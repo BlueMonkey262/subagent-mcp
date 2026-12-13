@@ -13,7 +13,7 @@ import { newestFirst, pageAgents, type ListAgentsInput, type TaskDependency } fr
 import { databasePath, durableJson, lanePaths, manifestPath, readManifest, type GenerationManifest } from "./generation-layout.js";
 import { GenerationState } from "./generation-state.js";
 import { errorBody, GenerationPeer, record, type Row, type WorkerInit, type WorkerView } from "./generation-wire.js";
-import { BUILD_ID, buildsDirectory, GENERATION_PROTOCOL, prepareHostBuild, verifyHostBuild } from "./host-builds.js";
+import { BUILD_ID, BuildNotPreparedError, buildsDirectory, GENERATION_PROTOCOL, prepareHostBuild, verifyHostBuild } from "./host-builds.js";
 import {
   claimHostSocket, delay, HOST_PROTOCOL, hostPaths, isAlive, permits, publishHostKey, readSnapshot, recordHostSocket,
   releaseHostSocket, ownsHostPaths, roleKey, sendSocketMessage, SocketLines, type HostHello, type HostPaths, type HostRole,
@@ -735,11 +735,17 @@ class HostRouter {
     if (typeof requested !== "string" || !BUILD_ID.test(requested)) {
       throw new Error(input.rollback === true ? "There is no previous build to roll back to" : "Supply a prepared build ID");
     }
-    if (requested === this.#active().build) return Promise.resolve({ upgraded: false, active_build: requested });
+    if (requested === this.#active().build) {
+      this.#lastUpgradeError = undefined;
+      return Promise.resolve({ upgraded: false, active_build: requested });
+    }
     this.#staging = requested;
-    this.#lastUpgradeError = undefined;
-    const upgrade = this.#stage(requested).catch(error => {
-      this.#lastUpgradeError = errorBody(error).message;
+    const upgrade = this.#stage(requested).then(result => {
+      this.#lastUpgradeError = undefined;
+      return result;
+    }, error => {
+      // An unknown ID is a rejected request. Keep actual candidate failures visible.
+      if (!(error instanceof BuildNotPreparedError)) this.#lastUpgradeError = errorBody(error).message;
       throw error;
     }).finally(() => { this.#staging = undefined; this.#transition = undefined; });
     this.#transition = upgrade;

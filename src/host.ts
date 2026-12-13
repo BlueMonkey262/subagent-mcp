@@ -1,3 +1,4 @@
+import { BuildNotPreparedError } from "./host-builds.js";
 import { buildDashboard } from "./dashboard.js";
 import { deliverCodexPing } from "./codex-notify.js";
 import { catalogJson, TOOL_CATALOG, validateToolInput } from "./tool-catalog.js";
@@ -1173,6 +1174,14 @@ async function runHostRuntime(paths: HostPaths, worker?: WorkerHostOptions): Pro
   };
 }
 
+// Rolling upgrades can leave an older coordinator serving the socket. Match only a
+// missing build directory, never a missing file inside a damaged build.
+function legacyMissingBuild(message: unknown): string | undefined {
+  if (typeof message !== "string") return undefined;
+  return /^(?:ENOENT: )?ENOENT: .*realpath '.*\/builds\/([a-f0-9]{64})'$/.exec(message)?.[1]
+    ?? /^Build ([a-f0-9]{64}) is missing for project .*\. Builds are project-specific\./.exec(message)?.[1];
+}
+
 export class HostClient {
   readonly #socket: Socket;
   readonly #pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>();
@@ -1245,6 +1254,16 @@ export class HostClient {
       }
     });
     this.#socket.write(`${JSON.stringify({ id, method, token: this.credential, ...(params === undefined ? {} : { params }) })}\n`);
+    if (method === "upgrade_host") return response.catch(error => {
+      const build = legacyMissingBuild(error.message);
+      if (build) throw new BuildNotPreparedError(build);
+      throw error;
+    });
+    if (method === "host_status" || method === "get_dashboard") return response.then(result => {
+      const status = method === "get_dashboard" && isRecord(result) ? result.host : result;
+      if (isRecord(status) && legacyMissingBuild(status.last_upgrade_error)) delete status.last_upgrade_error;
+      return result;
+    });
     return response;
   }
 
