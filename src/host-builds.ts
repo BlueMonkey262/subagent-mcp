@@ -120,7 +120,15 @@ export async function verifyHostBuild(cwd: string, build: string): Promise<strin
   if (!BUILD_ID.test(build)) throw new Error("Expected a prepared build's 64-character SHA-256 ID");
   const builds = buildsDirectory(cwd);
   const root = join(builds, build);
-  if (await realpath(root) !== resolve(await realpath(projectState(cwd)), "builds", build)) {
+  const canonical = await realpath(root).catch(error => {
+    if (error?.code !== "ENOENT") throw error;
+    throw new Error(
+      `Build ${build} is missing for project ${cwd}. Builds are project-specific. ` +
+      "Run subagent-mcp host prepare from that directory or pass --cwd DIR, then upgrade with the returned ID.",
+      { cause: error },
+    );
+  });
+  if (canonical !== resolve(await realpath(projectState(cwd)), "builds", build)) {
     throw new Error("Prepared build must be inside private build storage");
   }
   const info = await lstat(root);

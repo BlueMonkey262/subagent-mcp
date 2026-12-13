@@ -81,6 +81,18 @@ subagent-mcp host upgrade <build-id>
 subagent-mcp host status
 ```
 
+Each project stores its own builds. From another directory, pass the same `--cwd` to both commands.
+
+```sh
+project="/path/to/project"
+build=$(subagent-mcp host prepare --cwd "$project") &&
+  subagent-mcp host upgrade "$build" --cwd "$project"
+```
+
+Preparation reports the target project on stderr and prints only the build ID on stdout.
+`host status` and `host rollback` accept the same flag. The optional install path is resolved
+relative to the calling directory, even with `--cwd`.
+
 `host prepare` with no path uses the checkout that provided the command. Prepare only builds
 you trust to execute under your account. Preparation is a local operator command. The MCP owner
 tool `upgrade_host` accepts only a prepared build ID, never a checkout path or a build command.

@@ -337,7 +337,7 @@ export const TOOL_CATALOG: readonly ToolDefinition[] = [
   {
     name: "upgrade_host",
     title: "Upgrade host",
-    description: "Switch new work to a build explicitly prepared by the operator with subagent-mcp host prepare. Running work keeps its owner. With rollback, switch new work back to the previous build.",
+    description: "Switch new work to a build explicitly prepared by the operator with subagent-mcp host prepare --cwd DIR for this project. Running work keeps its owner. With rollback, switch new work back to the previous build.",
     inputSchema: {
       build: z.string().regex(/^[a-f0-9]{64}$/).optional().describe("Prepared build ID"),
       rollback: z.boolean().optional().describe("Stage the previously active build instead"),
