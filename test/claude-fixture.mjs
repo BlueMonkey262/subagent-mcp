@@ -147,4 +147,6 @@ lines.on("line", (line) => {
   }
 });
 
-process.on("SIGTERM", () => process.exit(0));
+// CLAUDE_FIXTURE_IGNORE_SIGTERM simulates a CLI that ignores SIGTERM, so only SIGKILL stops it.
+if (process.env.CLAUDE_FIXTURE_IGNORE_SIGTERM === "1") process.on("SIGTERM", () => undefined);
+else process.on("SIGTERM", () => process.exit(0));

@@ -797,6 +797,34 @@ test("the MCP server lists the catalog, forwards calls, and reports bad argument
   }
 });
 
+test("the MCP proxy exits when its client closes stdin, releasing its host connection", { timeout: 30_000 }, async () => {
+  const cwd = await configuredCwd("subagent-host-eof-");
+  const env = {
+    ...process.env,
+    SUBAGENT_MCP_UPDATE_CHECK: "0",
+    SUBAGENT_MCP_AGENTS_DIR: daemonOptions(cwd).agentsDirectory,
+    SUBAGENT_MCP_MODELS_FILE: daemonOptions(cwd).modelsFile,
+  } as Record<string, string>;
+  for (const flag of ["HOST", "ROUTER", "STARTER_PID", "DEPTH", "CHILD_TOKEN", "PARENT_SOCKET"]) delete env[`SUBAGENT_MCP_${flag}`];
+  const proxy = spawn(process.execPath, [serverPath], { cwd, env, stdio: ["pipe", "ignore", "ignore"] });
+  try {
+    const deadline = Date.now() + 10_000;
+    let connected = false;
+    while (Date.now() < deadline && !connected) {
+      const client = await HostClient.connect(hostPaths(cwd).socketPath, 100).catch(() => undefined);
+      if (client) { connected = true; client.close(); } else await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.ok(connected, "host did not start");
+    await new Promise(resolve => setTimeout(resolve, 300));
+    assert.equal(proxy.exitCode, null);
+    proxy.stdin!.end();
+    assert.equal(await waitForChild(proxy, 5_000), 0);
+  } finally {
+    if (proxy.exitCode === null) proxy.kill("SIGKILL");
+    await stopDaemon(cwd);
+  }
+});
+
 test("list_models names the models.yaml the host loaded", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "subagent-host-"));
   const supervisor = new Supervisor({ registry: registry(), adapters: new AdapterRegistry([new FakeAdapter("codex")]), cwd });

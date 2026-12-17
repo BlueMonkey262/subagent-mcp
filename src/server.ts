@@ -37,6 +37,20 @@ async function main(): Promise<void> {
     modelsFileChecked: models.checked,
     scriptPath: fileURLToPath(import.meta.url),
   });
+  // The host process owns the agents. Exiting this proxy must not kill them. A client that goes
+  // away without signalling (its stdin closes) must still end the proxy: a live proxy holds its host
+  // connection open, and a router with a connected client never reaches its idle exit.
+  let closing = false;
+  const shutdown = (): void => {
+    if (closing) return;
+    closing = true;
+    host.close();
+    process.exit(0);
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+  process.stdin.once("end", shutdown);
+  process.stdin.once("close", shutdown);
   host.onDetached(createChannelNotifier(server.server));
   host.onEnsemble(createEnsembleChannelNotifier(server.server));
   await host.connect();
@@ -113,14 +127,6 @@ async function main(): Promise<void> {
   // Probes and non-Claude clients never attach; the queue is drained after initialize for Claude Code.
   attachSessionAfterInitialize(server.server, host);
   await server.connect(transport);
-
-  // The host process owns the agents. Exiting this proxy must not kill them.
-  const shutdown = (): void => {
-    host.close();
-    process.exit(0);
-  };
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
 }
 
 /**

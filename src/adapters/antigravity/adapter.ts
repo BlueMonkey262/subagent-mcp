@@ -16,6 +16,16 @@ import { ensureAntigravityAgent } from "./agent-definition.js";
 const DEFAULT_INIT_TIMEOUT_MS = 15_000;
 const DEFAULT_INTERRUPT_GRACE_MS = 2_000;
 const DEFAULT_STDERR_LIMIT_BYTES = 32 * 1024;
+
+/**
+ * How long a session's CLI process stays up after its turn settles, so a quick resume can reuse
+ * it. After that it is stopped and a later resume starts a new process on the same session. Each
+ * idle process also keeps its own MCP servers running, so keeping every finished session's process
+ * until host shutdown accumulates process trees on a long-lived host.
+ */
+const DEFAULT_IDLE_CLOSE_MS = 5 * 60_000;
+/** After SIGTERM, how long a stopped process gets to exit before its process group is killed. */
+const DEFAULT_KILL_GRACE_MS = 2_000;
 const ANTIGRAVITY_EFFORT_LEVELS = ["low", "medium", "high"] as const;
 
 type SpawnProcess = (
@@ -34,6 +44,10 @@ export interface AntigravityAdapterOptions {
   readonly env?: Readonly<Record<string, string>>;
   readonly buffer?: EventBuffer;
   readonly spawnProcess?: SpawnProcess;
+  /** How long a settled session's process is kept for a quick resume before it is stopped (default 5 min). */
+  readonly idleCloseMs?: number;
+  /** SIGTERM-to-SIGKILL grace when a process is stopped (default 2s). */
+  readonly killGraceMs?: number;
 }
 
 export class AntigravityAdapterError extends SubagentError {
@@ -91,6 +105,9 @@ interface AntigravitySession {
   /** Set when stop/timeout signals the process group. `process.kill(-pid)` does not set `child.killed`. */
   terminated: boolean;
   initTimer?: NodeJS.Timeout;
+  /** Armed when a turn settles; stops the idle process. */
+  idleTimer?: NodeJS.Timeout;
+  killTimer?: NodeJS.Timeout;
 }
 
 /**
@@ -127,9 +144,14 @@ export class AntigravityAdapter implements BackendAdapter {
     await this.#prepareAgentDefinition(request.cwd, request.antigravityAgent, request.antigravityAgentFile);
     const turnId = randomUUID();
     const session = this.#launch(request, turnId);
-    const agentId = await session.ready.promise;
-    await this.#sendUserTurn(session, request.prompt, turnId, request.timeoutMs);
-    return { agentId, turnId, backend: this.backend };
+    try {
+      const agentId = await session.ready.promise;
+      await this.#sendUserTurn(session, request.prompt, turnId, request.timeoutMs);
+      return { agentId, turnId, backend: this.backend };
+    } catch (error) {
+      this.#terminate(session);
+      throw error;
+    }
   }
 
   async resume(request: ResumeRequest): Promise<AdapterTurn> {
@@ -146,8 +168,15 @@ export class AntigravityAdapter implements BackendAdapter {
       const turnId = randomUUID();
       existing.turnCount += 1;
       existing.currentTurn = newTurn(turnId);
+      this.#disarmIdle(existing);
       this.#emit(existing, "thread.started", { threadId: request.agentId, turnId });
-      await this.#sendUserTurn(existing, request.prompt, turnId, request.timeoutMs);
+      try {
+        await this.#sendUserTurn(existing, request.prompt, turnId, request.timeoutMs);
+      } catch (error) {
+        // stdin is gone, so this process cannot take another turn.
+        this.#terminate(existing);
+        throw error;
+      }
       return { agentId: request.agentId, turnId, backend: this.backend };
     }
 
@@ -162,7 +191,13 @@ export class AntigravityAdapter implements BackendAdapter {
       ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
       ...(request.reasoningEffort === undefined ? {} : { reasoningEffort: request.reasoningEffort }),
     }, turnId, request.agentId);
-    const actualId = await session.ready.promise;
+    let actualId: string;
+    try {
+      actualId = await session.ready.promise;
+    } catch (error) {
+      this.#terminate(session);
+      throw error;
+    }
     if (actualId !== request.agentId) {
       this.#terminate(session);
       throw new AntigravityAdapterError("Antigravity resumed with a different conversation ID", {
@@ -170,7 +205,12 @@ export class AntigravityAdapter implements BackendAdapter {
         actual: actualId,
       });
     }
-    await this.#sendUserTurn(session, request.prompt, turnId, request.timeoutMs);
+    try {
+      await this.#sendUserTurn(session, request.prompt, turnId, request.timeoutMs);
+    } catch (error) {
+      this.#terminate(session);
+      throw error;
+    }
     return { agentId: actualId, turnId, backend: this.backend };
   }
 
@@ -512,6 +552,7 @@ export class AntigravityAdapter implements BackendAdapter {
       ...(finalText === undefined ? {} : { finalText }),
       ...(usage === undefined ? {} : { usage }),
     });
+    this.#armIdle(session);
   }
 
   #write(session: AntigravitySession, value: Readonly<Record<string, unknown>>): Promise<void> {
@@ -539,6 +580,8 @@ export class AntigravityAdapter implements BackendAdapter {
 
   #onExit(session: AntigravitySession, code: number | null, signal: NodeJS.Signals | null): void {
     session.exited = true;
+    this.#disarmIdle(session);
+    if (session.killTimer !== undefined) clearTimeout(session.killTimer);
     if (session.initTimer) clearTimeout(session.initTimer);
     if (session.stdoutBuffer.trim() !== "" && !session.currentTurn.terminal) {
       this.#protocolFailure(session, "Antigravity stdout ended with an incomplete NDJSON line", { trailingBytes: Buffer.byteLength(session.stdoutBuffer) });
@@ -615,9 +658,38 @@ export class AntigravityAdapter implements BackendAdapter {
     return session;
   }
 
+  #armIdle(session: AntigravitySession): void {
+    this.#disarmIdle(session);
+    if (session.exited) return;
+    const timer = setTimeout(() => {
+      delete session.idleTimer;
+      if (session.exited || !session.currentTurn.terminal) return;
+      this.#terminate(session);
+    }, this.#options.idleCloseMs ?? DEFAULT_IDLE_CLOSE_MS);
+    timer.unref();
+    session.idleTimer = timer;
+  }
+
+  #disarmIdle(session: AntigravitySession): void {
+    if (session.idleTimer === undefined) return;
+    clearTimeout(session.idleTimer);
+    delete session.idleTimer;
+  }
+
+  /**
+   * Stop the process for good: no resume reuses it after this. SIGTERM the process group, then
+   * SIGKILL it if the leader has not exited after the grace period.
+   */
   #terminate(session: AntigravitySession): void {
+    this.#disarmIdle(session);
     session.terminated = true;
+    if (session.exited) return;
     signalProcessGroup(session.child, "SIGTERM");
+    if (session.killTimer !== undefined) return;
+    session.killTimer = setTimeout(() => {
+      if (!session.exited) signalProcessGroup(session.child, "SIGKILL");
+    }, this.#options.killGraceMs ?? DEFAULT_KILL_GRACE_MS);
+    session.killTimer.unref();
   }
 }
 

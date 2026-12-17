@@ -10,7 +10,7 @@ const conversationId = conversationIndex >= 0
 let step = 0;
 
 if (invocation) {
-  writeFileSync(invocation, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), customEnv: process.env.ANTIGRAVITY_FIXTURE_CUSTOM }));
+  writeFileSync(invocation, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), customEnv: process.env.ANTIGRAVITY_FIXTURE_CUSTOM, pid: process.pid }));
 }
 
 function send(value) {
@@ -126,7 +126,9 @@ lines.on("line", (line) => {
 process.on("SIGINT", () => {
   send({ event: "result", result: { conversation_id: conversationId, status: "INTERRUPTED", response: "" } });
 });
-process.on("SIGTERM", () => {
+// ANTIGRAVITY_FIXTURE_IGNORE_SIGTERM simulates a CLI that ignores SIGTERM, so only SIGKILL stops it.
+if (process.env.ANTIGRAVITY_FIXTURE_IGNORE_SIGTERM === "1") process.on("SIGTERM", () => undefined);
+else process.on("SIGTERM", () => {
   clearInterval(keepAlive);
   process.exit(0);
 });

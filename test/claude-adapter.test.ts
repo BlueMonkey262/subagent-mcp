@@ -277,3 +277,48 @@ test("stopped-process resume passes exact session ID and preserves identity", as
     await adapter.closeAll();
   }
 });
+
+async function waitFor(condition: () => boolean, timeoutMs = 3_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error("condition not met in time");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+test("an idle session's process is stopped after idleCloseMs and resumes cold", async () => {
+  const cwd = await realpath(await mkdtemp(path.join(os.tmpdir(), "claude-adapter-idle-")));
+  const invocation = path.join(cwd, "invocation.json");
+  const adapter = new ClaudeAdapter({
+    executable: process.execPath, executableArgs: [fixture], initTimeoutMs: 1_000, interruptGraceMs: 300,
+    env: { CLAUDE_FIXTURE_INVOCATION: invocation }, idleCloseMs: 50,
+  });
+  const request = spawnRequest(cwd, "FIRST");
+  try {
+    const first = await adapter.spawn(request);
+    await eventsThrough(adapter, first.agentId, (event) => event.type === "turn.completed");
+    await waitFor(() => adapter.liveness(first.agentId).state === "stale");
+    const resumed = await adapter.resume(resumeRequest(request, first.agentId, "RESUMED"));
+    await eventsThrough(adapter, resumed.agentId, (event) =>
+      event.type === "turn.completed" && event.data.turnId === resumed.turnId);
+    const invocationData = JSON.parse(await readFile(invocation, "utf8"));
+    assert.ok(invocationData.argv.includes(`--resume=${first.agentId}`));
+  } finally {
+    await adapter.closeAll();
+  }
+});
+
+test("a stopped process that ignores SIGTERM is killed after killGraceMs", async () => {
+  const cwd = await realpath(await mkdtemp(path.join(os.tmpdir(), "claude-adapter-kill-")));
+  const adapter = new ClaudeAdapter({
+    executable: process.execPath, executableArgs: [fixture], initTimeoutMs: 1_000, interruptGraceMs: 300,
+    env: { CLAUDE_FIXTURE_IGNORE_SIGTERM: "1" }, idleCloseMs: 30, killGraceMs: 100,
+  });
+  try {
+    const first = await adapter.spawn(spawnRequest(cwd, "FIRST"));
+    await eventsThrough(adapter, first.agentId, (event) => event.type === "turn.completed");
+    await waitFor(() => adapter.liveness(first.agentId).state === "stale");
+  } finally {
+    await adapter.closeAll();
+  }
+});

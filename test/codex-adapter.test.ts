@@ -552,3 +552,88 @@ test("providerInfo: a hung section times out on its own and a child ignoring SIG
   assert.deepEqual((server.child as unknown as { signals: string[] }).signals, ["SIGTERM", "SIGKILL"]);
   });
 });
+
+test("Codex reaps a settled thread's app-server after idleCloseMs and relaunches it on resume", async () => {
+  const first = fakeCodexServer({}, () => [], ["SIGTERM"]);
+  const second = fakeCodexServer();
+  const servers = [first, second];
+  const adapter = new CodexAdapter({ spawnProcess: () => servers.shift()!.child, idleCloseMs: 20, probeReapGraceMs: 10 });
+  const request = spawnRequest();
+  const { agentId } = await adapter.spawn(request);
+  await waitForTurnCompleted(adapter, agentId);
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  const signals = (first.child as unknown as { signals: NodeJS.Signals[] }).signals;
+  assert.deepEqual(signals, ["SIGTERM"]);
+  assert.equal(adapter.liveness(agentId).state, "stale");
+
+  const { currentSequence } = adapter.buffer.read(agentId);
+  await adapter.resume({ ...request, agentId, prompt: "again" });
+  await waitForTurnCompleted(adapter, agentId, currentSequence);
+  assert.equal(second.received["thread/resume"]?.[0]?.threadId, agentId);
+  assert.equal(first.received["turn/start"]?.length, 1);
+  await adapter.closeAll();
+});
+
+test("Codex does not reap an app-server while its turn is still running", async () => {
+  const server = fakeCodexServer({}, () => [{ hold: true }], ["SIGTERM"]);
+  const adapter = new CodexAdapter({ spawnProcess: () => server.child, idleCloseMs: 20, probeReapGraceMs: 10 });
+  const { agentId } = await adapter.spawn(spawnRequest());
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.deepEqual((server.child as unknown as { signals: NodeJS.Signals[] }).signals, []);
+  assert.equal(adapter.liveness(agentId).state, "live");
+  await adapter.closeAll();
+});
+
+test("Codex reaps the app-server when thread/start fails", async () => {
+  const server = fakeCodexServer({ "thread/start": () => ({ error: { code: -32000, message: "boom" } }) }, () => [], ["SIGTERM"]);
+  const adapter = new CodexAdapter({ spawnProcess: () => server.child, probeReapGraceMs: 10 });
+  await assert.rejects(adapter.spawn(spawnRequest()));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual((server.child as unknown as { signals: NodeJS.Signals[] }).signals, ["SIGTERM"]);
+});
+
+test("Codex reaps the app-server when a cold thread/resume fails", async () => {
+  const server = fakeCodexServer({ "thread/resume": () => ({ error: { code: -32000, message: "no such thread" } }) }, () => [], ["SIGTERM"]);
+  const adapter = new CodexAdapter({ spawnProcess: () => server.child, probeReapGraceMs: 10 });
+  await assert.rejects(adapter.resume({ ...spawnRequest(), agentId: "thread-9", prompt: "again" }));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual((server.child as unknown as { signals: NodeJS.Signals[] }).signals, ["SIGTERM"]);
+});
+
+test("Codex still reaps a warm app-server whose turn/start failed", async () => {
+  let turns = 0;
+  const server = fakeCodexServer({
+    "turn/start": () => (++turns === 2 ? { error: { code: -32000, message: "refused" } } : undefined as unknown as FakeResponse),
+  }, () => [], ["SIGTERM"]);
+  const adapter = new CodexAdapter({ spawnProcess: () => server.child, idleCloseMs: 30, probeReapGraceMs: 10 });
+  const request = spawnRequest();
+  const { agentId } = await adapter.spawn(request);
+  await waitForTurnCompleted(adapter, agentId);
+  await assert.rejects(adapter.resume({ ...request, agentId, prompt: "again" }));
+  await new Promise((resolve) => setTimeout(resolve, 90));
+  assert.deepEqual((server.child as unknown as { signals: NodeJS.Signals[] }).signals, ["SIGTERM"]);
+});
+
+test("Codex relaunches on resume after close() even before the old process has exited", async () => {
+  const first = fakeCodexServer();
+  const second = fakeCodexServer();
+  const servers = [first, second];
+  const adapter = new CodexAdapter({ spawnProcess: () => servers.shift()!.child, probeReapGraceMs: 10 });
+  const request = spawnRequest();
+  const { agentId } = await adapter.spawn(request);
+  await waitForTurnCompleted(adapter, agentId);
+  await adapter.close(agentId); // the fake ignores SIGTERM, so it is still "running"
+  const { currentSequence } = adapter.buffer.read(agentId);
+  await adapter.resume({ ...request, agentId, prompt: "again" });
+  await waitForTurnCompleted(adapter, agentId, currentSequence);
+  assert.equal(first.received["turn/start"]?.length, 1);
+  assert.equal(second.received["thread/resume"]?.[0]?.threadId, agentId);
+});
+
+test("closeAll escalates to SIGKILL for an app-server that ignores SIGTERM", async () => {
+  const server = fakeCodexServer({}, () => [], ["SIGKILL"]);
+  const adapter = new CodexAdapter({ spawnProcess: () => server.child, probeReapGraceMs: 10 });
+  await adapter.spawn(spawnRequest());
+  await adapter.closeAll();
+  assert.deepEqual((server.child as unknown as { signals: NodeJS.Signals[] }).signals, ["SIGTERM", "SIGKILL"]);
+});

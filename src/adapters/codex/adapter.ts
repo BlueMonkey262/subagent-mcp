@@ -2,7 +2,7 @@ import { spawn as nodeSpawn, type ChildProcessWithoutNullStreams, type SpawnOpti
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
-import { signalProcessGroup } from "../../process-group.js";
+import { signalOrphanedGroup, signalProcessGroup } from "../../process-group.js";
 
 import type { ApprovalResolution } from "../../approval/types.js";
 import { SubagentError } from "../../core/errors.js";
@@ -40,6 +40,13 @@ const DAILY_USAGE_DAYS = 7;
 const DEFAULT_LIVE_SECTION_TIMEOUT_MS = 10_000;
 /** After SIGTERM, how long the `providerInfo` app-server gets to exit before SIGKILL. */
 const DEFAULT_PROBE_REAP_GRACE_MS = 2_000;
+/**
+ * How long a thread's `app-server` stays up after its turn settles. Each app-server loads this
+ * bridge as an MCP server, and that proxy holds the host router open, so keeping every finished
+ * thread's process alive pins the router, its workers and their children indefinitely. A later
+ * resume relaunches the process with `thread/resume`.
+ */
+const DEFAULT_IDLE_CLOSE_MS = 5 * 60_000;
 
 type SpawnProcess = (
   command: string,
@@ -60,6 +67,8 @@ export interface CodexAdapterOptions {
   readonly liveSectionTimeoutMs?: number;
   /** SIGTERM-to-SIGKILL grace for the `providerInfo` app-server (default 2s). */
   readonly probeReapGraceMs?: number;
+  /** How long a settled thread's app-server is kept for a quick resume before it is reaped (default 5 min). */
+  readonly idleCloseMs?: number;
 }
 
 export class CodexAdapterError extends SubagentError {
@@ -115,6 +124,10 @@ interface CodexSession {
   exited: boolean;
   nextRequestId: number;
   initTimer?: NodeJS.Timeout;
+  /** Armed when a turn settles; reaps the idle app-server. */
+  idleTimer?: NodeJS.Timeout;
+  /** Set once an idle reap has signalled the process, so a resume relaunches instead of reusing it. */
+  reaping?: boolean;
 }
 
 /** Persistent Codex `app-server` JSON-RPC adapter. One child process per session. */
@@ -146,6 +159,15 @@ export class CodexAdapter implements BackendAdapter {
     validateRequest(request.model, request.cwd);
     const policies = codexPolicies(request.env);
     const session = this.#launch(request);
+    try {
+      return await this.#spawnThread(session, request, policies);
+    } catch (error) {
+      this.#retire(session);
+      throw error;
+    }
+  }
+
+  async #spawnThread(session: CodexSession, request: SpawnRequest, policies: ReturnType<typeof codexPolicies>): Promise<AdapterTurn> {
     await this.#handshake(session);
     const threadStart = await this.#request(session, "thread/start", {
       cwd: request.cwd,
@@ -167,7 +189,7 @@ export class CodexAdapter implements BackendAdapter {
     validateRequest(request.model, request.cwd);
     const policies = codexPolicies(request.env);
     const existing = this.#sessions.get(request.agentId);
-    if (existing && !existing.exited) {
+    if (existing && !existing.exited && !existing.reaping) {
       if (!existing.currentTurn.terminal) {
         throw new CodexAdapterError(`Codex thread ${request.agentId} already has an active turn`, { agentId: request.agentId });
       }
@@ -175,6 +197,15 @@ export class CodexAdapter implements BackendAdapter {
       return { agentId: request.agentId, turnId: requireString(existing.currentTurn.id, "turn id"), backend: this.backend };
     }
     const session = this.#launch({ cwd: request.cwd, model: request.model, env: request.env }, request.agentId);
+    try {
+      return await this.#resumeThread(session, request, policies);
+    } catch (error) {
+      this.#retire(session);
+      throw error;
+    }
+  }
+
+  async #resumeThread(session: CodexSession, request: ResumeRequest, policies: ReturnType<typeof codexPolicies>): Promise<AdapterTurn> {
     await this.#handshake(session);
     const resumed = await this.#request(session, "thread/resume", {
       threadId: request.agentId,
@@ -201,6 +232,8 @@ export class CodexAdapter implements BackendAdapter {
     if (turn.terminal) return;
     if (turn.interruptPromise) return turn.interruptPromise;
     turn.interruptRequested = true;
+    // The group signal below reaches the app-server itself, so a later resume must relaunch it.
+    session.reaping = true;
     // turn/interrupt does not reap shells Codex already spawned (cargo, check_task).
     // Signal the whole process group first; the protocol interrupt is best-effort after that.
     this.#signalGroup(session, "SIGTERM");
@@ -262,7 +295,9 @@ export class CodexAdapter implements BackendAdapter {
 
   async close(agentId: string): Promise<void> {
     const session = this.#requireSession(agentId);
+    session.reaping = true;
     if (!session.currentTurn.terminal) await this.interrupt(agentId);
+    this.#disarmIdle(session);
     this.#terminate(session);
   }
 
@@ -338,6 +373,9 @@ export class CodexAdapter implements BackendAdapter {
       this.#signalGroup(session, signal);
       await Promise.race([exited, delay(this.#options.probeReapGraceMs ?? DEFAULT_PROBE_REAP_GRACE_MS)]);
     }
+    // The leader can exit on SIGTERM while a descendant that ignores it (a shell, an MCP server)
+    // stays in the group. Kill whatever is left right away, while the group id cannot have been reused.
+    if (session.exited) signalOrphanedGroup(session.child, "SIGKILL");
     if (session.exited) this.#launches.delete(session);
     else session.child.once("exit", () => this.#launches.delete(session));
   }
@@ -355,9 +393,14 @@ export class CodexAdapter implements BackendAdapter {
     return models;
   }
 
+  /** SIGTERM every app-server, then SIGKILL what is still running after the grace period. */
   async closeAll(): Promise<void> {
-    for (const session of this.#sessions.values()) this.#terminate(session);
-    for (const launch of this.#launches) this.#terminate(launch);
+    const live = [...new Set([...this.#sessions.values(), ...this.#launches])].filter((session) => !session.exited);
+    for (const session of live) {
+      this.#disarmIdle(session);
+      session.reaping = true;
+    }
+    await Promise.all(live.map((session) => this.#reap(session)));
   }
 
   /**
@@ -416,6 +459,7 @@ export class CodexAdapter implements BackendAdapter {
 
   async #startTurn(session: CodexSession, prompt: string, timeoutMs?: number, reasoningEffort?: string, overrides: Record<string, unknown> = {}): Promise<void> {
     if (!session.threadId) throw new CodexAdapterError("Cannot start a Codex turn before thread/start resolves");
+    this.#disarmIdle(session);
     session.currentTurn = { terminal: false, interruptRequested: false, timedOut: false };
     delete session.lastUsage;
     delete session.turnUsageBase;
@@ -431,6 +475,7 @@ export class CodexAdapter implements BackendAdapter {
       turn.id = requireString(get(started, "turn", "id"), "turn/start response turn.id");
     } catch (error) {
       turn.terminal = true;
+      this.#armIdle(session);
       throw error;
     }
     const turnId = turn.id;
@@ -674,6 +719,33 @@ export class CodexAdapter implements BackendAdapter {
       ...(finalText === undefined ? {} : { finalText }),
       ...(usage === undefined ? {} : { usage }),
     });
+    this.#armIdle(session);
+  }
+
+  #armIdle(session: CodexSession): void {
+    this.#disarmIdle(session);
+    if (session.exited) return;
+    const timer = setTimeout(() => {
+      delete session.idleTimer;
+      if (session.exited || !session.currentTurn.terminal) return;
+      this.#retire(session);
+    }, this.#options.idleCloseMs ?? DEFAULT_IDLE_CLOSE_MS);
+    timer.unref();
+    session.idleTimer = timer;
+  }
+
+  /** Stop reusing this app-server and reap it: SIGTERM, then SIGKILL after the grace period. */
+  #retire(session: CodexSession): void {
+    this.#disarmIdle(session);
+    if (session.reaping && session.exited) return;
+    session.reaping = true;
+    void this.#reap(session);
+  }
+
+  #disarmIdle(session: CodexSession): void {
+    if (session.idleTimer === undefined) return;
+    clearTimeout(session.idleTimer);
+    delete session.idleTimer;
   }
 
   #request(session: CodexSession, method: string, params: Readonly<Record<string, unknown>>): Promise<Readonly<Record<string, unknown>>> {
@@ -704,6 +776,7 @@ export class CodexAdapter implements BackendAdapter {
 
   #onExit(session: CodexSession, code: number | null, signal: NodeJS.Signals | null): void {
     session.exited = true;
+    this.#disarmIdle(session);
     for (const pending of session.outgoing.values()) {
       if (!pending.settled) {
         pending.settled = true;
