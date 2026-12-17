@@ -26,6 +26,21 @@ export function signalProcessGroup(child: ChildProcess, signal: NodeJS.Signals):
 }
 
 /**
+ * Signal what is left of an exited child's process group. Call it right after the leader's exit
+ * is observed: the group id stays reserved while any member is alive, so it still names the same
+ * group. Does nothing for a child that was never a group leader or whose group is empty.
+ */
+export function signalOrphanedGroup(child: ChildProcess, signal: NodeJS.Signals): void {
+  const pid = child.pid;
+  if (typeof pid !== "number" || pid <= 0) return;
+  try {
+    process.kill(-pid, signal);
+  } catch {
+    // Empty group (ESRCH) or not a group leader.
+  }
+}
+
+/**
  * Signal descendants only, leaving the leader alive so a protocol interrupt can still
  * be written to its stdin. Used when the CLI must observe the stop before the group
  * is torn down.
