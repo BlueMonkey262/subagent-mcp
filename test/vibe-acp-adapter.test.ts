@@ -142,6 +142,59 @@ test("a turn runs in ask mode with the model from the environment, never written
   }
 });
 
+test("ACP confirms each explicit policy and only forces tool prompts under ask", async () => {
+  for (const mode of ["ask", "accept-edits", "smart-approve", "auto-approve"] as const) {
+    const h = await harness();
+    const adapter = h.make();
+    const permission: PermissionConfig = { ...escalate, mode, default: mode === "auto-approve" ? "allow" : "escalate" };
+    try {
+      const turn = await adapter.spawn(request(h.dir, "hi", { permission }));
+      await until(adapter, turn.agentId, completed);
+      const entries = await h.entries();
+      const env = entries.find(entry => entry.method === "mode-env");
+      assert.equal(env?.policy, mode);
+      assert.equal(env?.edit, mode === "ask" ? "ask" : undefined);
+      assert.ok(!entries.some(entry => entry.method === "session/set_mode"));
+      await assert.rejects(adapter.resume({ ...request(h.dir, "again"), agentId: turn.agentId }), /policy changed/);
+    } finally {
+      await adapter.closeAll();
+    }
+  }
+});
+
+test("ACP restores smart approval on cold resume and bridges remaining prompts", async () => {
+  const h = await harness();
+  const adapter = h.make();
+  try {
+    const turn = await adapter.resume({ ...request(h.dir, "APPROVE", { permission: { ...escalate, mode: "smart-approve" } }), agentId: "acp:acp-sess-1" });
+    const events = await until(adapter, turn.agentId, event => event.type === "approval.requested");
+    const approval = events.at(-1)!;
+    assert.ok(approval.type === "approval.requested");
+    assert.equal((await h.entries()).find(entry => entry.method === "mode-env")?.policy, "smart-approve");
+    await adapter.approve(turn.agentId, { requestId: approval.data.requestId, decision: "deny" });
+    assert.equal(done(await until(adapter, turn.agentId, completed, approval.sequence)).finalText, "done:reject_once");
+  } finally {
+    await adapter.closeAll();
+  }
+});
+
+test("ACP refuses incompatible rules and unconfirmed modes before prompting", async () => {
+  const h = await harness({ VIBE_ACP_FIXTURE_MODE: "auto-approve" });
+  const adapter = h.make();
+  try {
+    for (const mode of ["smart-approve", "accept-edits", "auto-approve"] as const) {
+      const permission: PermissionConfig = { ...escalate, mode, default: mode === "auto-approve" ? "allow" : "escalate", deny: ["Write"] };
+      await assert.rejects(adapter.spawn(request(h.dir, "hi", { permission })), /cannot enforce per-command/);
+    }
+    await assert.rejects(adapter.spawn(request(h.dir, "hi", { permission: { ...escalate, mode: "smart-approve", default: "allow" } })), /escalate or deny/);
+    assert.deepEqual(await h.entries(), []);
+    await assert.rejects(adapter.spawn(request(h.dir, "hi", { permission: { ...escalate, mode: "smart-approve" } })), /did not confirm approval policy/);
+    assert.ok(!(await h.entries()).some(entry => entry.method === "session/prompt"));
+  } finally {
+    await adapter.closeAll();
+  }
+});
+
 test("an alias Vibe does not run is refused instead of silently using the default model", async () => {
   const h = await harness();
   const adapter = h.make();
@@ -309,6 +362,27 @@ test("vibeTransport loads, is refused off Vibe, and acp refuses an unenforceable
   assert.throws(() => new ConfigRegistry([priced], roster).resolveAgent({ agent: "acp", model: "m" }), /vibe-acp cannot enforce/);
   await write("vibeTransport: sse\n");
   await assert.rejects(loadAgentConfig(file), /must be "cli" or "acp"/);
+});
+
+test("bundled Vibe agents advertise policies and smart approval reaches the supervisor", async () => {
+  const h = await harness();
+  const agents = await Promise.all(["acp", "edits", "smart", "general"].map(name =>
+    loadAgentConfig(path.join(process.cwd(), ".subagents", `vibe-${name}.md.example`))));
+  const roster: ModelRoster = { claude: [], codex: [], opencode: [], antigravity: [], cursor: [], copilot: [], vibe: [{ name: "m" }] };
+  const vibe = new VibeAdapter({ acp: { executable: process.execPath, executableArgs: [fixture] } });
+  const supervisor = new Supervisor({ registry: new ConfigRegistry(agents, roster), adapters: new AdapterRegistry([vibe]), cwd: h.dir });
+  try {
+    const { configs } = await supervisor.listAgentConfigs();
+    assert.deepEqual(Object.fromEntries(configs.map(c => [c.name, c.permission_mode])), {
+      "vibe-acp": "ask", "vibe-edits": "accept-edits", "vibe-smart": "smart-approve", "vibe-general": "auto-approve",
+    });
+    const asked = await supervisor.spawnAgent({ agent: "vibe-smart", model: "m", prompt: "APPROVE", description: "test" });
+    assert.equal(asked.status, "needs_approval");
+    const resolved = await supervisor.resolveApproval(String(asked.request_id), "deny");
+    assert.equal(resolved.result, "done:reject_once");
+  } finally {
+    await vibe.closeAll();
+  }
 });
 
 test("supervisor: deny rules answer Vibe without asking; dangerous requests wait for resolve_approval", async () => {

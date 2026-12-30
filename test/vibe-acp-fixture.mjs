@@ -7,7 +7,7 @@ import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs
 
 const logPath = process.env.VIBE_ACP_FIXTURE_LOG;
 const statePath = process.env.VIBE_ACP_FIXTURE_STATE;
-const model = process.env.VIBE_ACTIVE_MODEL ?? "";
+const model = process.env.VIBE_ACTIVE_MODEL ?? "mistral-5-flash";
 const log = (entry) => { if (logPath) appendFileSync(logPath, `${JSON.stringify({ ...entry, model, pid: process.pid })}\n`); };
 const send = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
 const update = (sessionId, body) => send({ method: "session/update", params: { sessionId, update: body } });
@@ -123,7 +123,12 @@ function handle(message) {
       send({ id, result: { sessionId, modes: { currentModeId: "accept-edits" }, configOptions: [
         { id: "thinking", currentValue: JSON.parse(process.env.VIBE_MODELS ?? "{}")[running]?.thinking ?? "high" },
         { id: "mode", currentValue: "accept-edits", type: "select", options: [] },
-        { id: "model", currentValue: running, type: "select", options: [{ value: "mistral-medium-3.5" }, { value: "zai-glm-5-3-flash" }] },
+        { id: "model", currentValue: running, type: "select", options: [
+          { value: "mistral-medium-3.5", description: "mistral-vibe-cli-latest", _meta: { thinking_levels: ["off", "high"] } },
+          { value: "mistral-5-flash", description: "mistral-5-0-flash", _meta: { thinking_levels: ["low", "high", "max"] } },
+          { value: "custom", description: "upstream", _meta: { thinking_levels: ["off", "xhigh", "special"] } },
+          { value: "zai-glm-5-3-flash" },
+        ] },
       ] } });
       return;
     }
@@ -140,6 +145,11 @@ function handle(message) {
       return;
     case "session/set_mode":
     case "session/set_config_option":
+      if (params.configId === "mode") {
+        log({ method: "mode-env", policy: process.env.VIBE_DEFAULT_APPROVAL_POLICY, edit: process.env.VIBE_TOOLS__EDIT__PERMISSION });
+        send({ id, result: { configOptions: [{ id: "mode", currentValue: process.env.VIBE_ACP_FIXTURE_MODE ?? params.value }] } });
+        return;
+      }
       send({ id, result: {} });
       return;
     case "session/cancel":

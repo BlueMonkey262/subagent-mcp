@@ -20,26 +20,45 @@ One `vibe-acp` process per agent, spawned in the agent's cwd with its own proces
 2. `session/new {cwd, mcpServers: []}`, or `session/resume {sessionId, cwd}` for a later turn when
    no process is warm (`session/load` if resume is unsupported; its replayed history is dropped,
    and its permission requests answered `cancelled`; no turn runs before step 3).
-3. `session/set_mode {modeId: "ask"}` always. Without it Vibe uses the user's `default_agent`
-   (`accept-edits` here), which writes files without asking.
+3. With no `permission.mode`, keep the original `session/set_mode {modeId: "ask"}`.
+   For an explicit policy, use `session/set_config_option` with `configId: "mode"` and
+   require a matching `currentValue` before prompting. Vibe 3.2.9 can silently ignore
+   unsupported `set_mode` requests. The child also gets `VIBE_DEFAULT_APPROVAL_POLICY`
+   so a rollout-gated policy is available at session creation.
 4. Optional `session/set_config_option` for `max_turns` (agent `maxTurns`) and `max_tokens`
    (`vibeMaxTokens`). There is no price option, so `vibeMaxPriceUsd` is refused for ACP agents.
 5. `session/prompt`; the response's `stopReason` ends the turn.
 
 The process stays warm between turns and is closed after 10 idle minutes; the next turn resumes.
 
-**Model.** `VIBE_ACTIVE_MODEL=<alias>` in the process environment. ACP's
-`set_config_option model` calls Vibe's `config/model/write`, which **persists `active_model` to
-the user's `~/.vibe/config.toml`** (observed live), so it is never used. The `model` config
+**Model.** The adapter sets `VIBE_ACTIVE_MODEL=<alias>` in the process environment.
+Vibe 3.1.2 persisted the ACP model and thinking options to `~/.vibe/config.toml`,
+so the adapter avoids those setters. The `model` config
 option in the `session/new` response is checked: a mismatch (an alias Vibe does not have) fails
-the spawn instead of silently running Vibe's default. The ACP `thinking` setter also persists to disk.
+the spawn instead of silently running Vibe's default.
 Instead both transports use a process-local `VIBE_MODELS` map keyed by alias with
 `alias`, `provider`, `name` and `thinking`. Vibe ignores sparse environment entries.
 ACP verifies the new session's reported thinking before prompting. CLI checks the
 completed export. Vibe 3.1.2 restored the original effort on a resumed request to a
 local mock provider even with a changed environment, so the supervisor refuses changes.
 
+## Model discovery
+
+For live discovery the bridge opens a separate `vibe-acp` process in a temporary directory.
+It sends only `initialize` and `session/new` and closes the process without a prompt.
+The `model` option lists each alias, its upstream name in `description` and the picker’s
+`_meta.thinking_levels`. Only the active alias has a confirmed `thinking` value.
+The bridge reports the levels in Vibe’s order, including custom strings. Cached prices,
+context and provider metadata apply only when the alias and upstream name both match.
+`live.roster_effort_mismatches` compares picker and roster sets without changing either.
+
 ## Approvals
+
+[Vibe approval policies](../../README.md#vibe-approval-policies) apply before the bridge.
+Only `ask` enables the tool overrides below and accepts per-command rules. In the other
+modes Vibe can execute calls without sending any request. With Vibe 3.2.9 and a local
+mock provider, Smart Approve ran a write classified safe and forwarded a flagged write
+to the bridge. The bridge's denial prevented the file from being created.
 
 Vibe sends a `tool_call` update (title, `kind`, `rawInput`, absolute `locations`,
 `_meta.tool_name`) and then `session/request_permission {toolCall: {toolCallId}, options}`. The
@@ -70,7 +89,7 @@ or timeout, open requests are answered `cancelled`, as ACP requires, and when th
 supervisor cancels any approval still parked for it (this applies to every backend).
 
 **What Vibe asks about.** In `ask` mode Vibe still auto-runs `read_file`, `grep` and shell
-commands on its own prefix allowlist (`ls` ran unasked live). So every process gets
+commands on its own prefix allowlist (`ls` ran unasked live). Each `ask` process gets
 `VIBE_TOOLS__BASH__ALLOWLIST=[]` (also `GIT_BASH`, `POWERSHELL`): each shell command reaches the
 policy. Tools that change files, run commands, reach the network or start Vibe subagents
 (`bash`, `git_bash`, `powershell`, `write_file`, `edit`, `search_replace`, `web_fetch`,

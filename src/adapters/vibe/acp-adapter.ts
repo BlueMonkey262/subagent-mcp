@@ -1,3 +1,6 @@
+import { mkdtemp, rmdir } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { spawn as nodeSpawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
 
@@ -7,6 +10,7 @@ import type { AgentEvent, NewAgentEvent, NormalizedEventData, NormalizedEventTyp
 import { signalProcessGroup } from "../../process-group.js";
 import { scanChildOutput } from "../../safety/output.js";
 import type { AdapterTurn, BackendAdapter, EventOptions, ResumeRequest, SpawnRequest } from "../adapter.js";
+import type { VibeCatalogModel } from "./parser.js";
 import { AcpClient, AcpRequestError, type AcpIncomingRequest } from "./acp-client.js";
 import {
   cumulativeFromPromptUsage,
@@ -19,7 +23,7 @@ import {
   type AcpToolCall,
 } from "./acp-events.js";
 import { parsePermissionOptions, selectPermissionOption, supportedDecisions, vibeAcpToolEnv, type PermissionOption } from "./acp-permissions.js";
-import { composeVibePrompt, VibeAdapterError, vibeEffortEnv } from "./arguments.js";
+import { composeVibePrompt, validateVibePermission, VibeAdapterError, vibeEffortEnv } from "./arguments.js";
 
 /**
  * Mistral Vibe over the Agent Client Protocol (`vibe-acp`, verified against 3.1.2;
@@ -41,15 +45,19 @@ export function isAcpAgentId(agentId: string): boolean {
   return agentId.startsWith(ACP_AGENT_PREFIX);
 }
 
-/** Every tool call goes through the bridge: the supervisor's policy decides, not a Vibe mode. */
-const ASK_MODE = "ask";
-
 const DEFAULT_STARTUP_TIMEOUT_MS = 90_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_INTERRUPT_GRACE_MS = 15_000;
 const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60_000;
 const DEFAULT_USAGE_BASELINE_WAIT_MS = 3_000;
 const METHOD_NOT_FOUND = -32601;
+const INITIALIZE = {
+  protocolVersion: 1,
+  // No fs or terminal delegation: Vibe does its own I/O in the session cwd. No elicitation,
+  // so Vibe disables its ask-the-user tool instead of blocking on a question.
+  clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+  clientInfo: { name: "subagent-mcp", version: "1" },
+};
 
 type SpawnProcess = (command: string, args: readonly string[], options: SpawnOptionsWithoutStdio) => ChildProcessWithoutNullStreams;
 
@@ -100,6 +108,7 @@ interface AcpSession {
   readonly agentId: string;
   readonly sessionId: string;
   readonly model: string;
+  readonly mode: TurnRequest["permission"]["mode"];
   readonly cwd: string;
   readonly client: AcpClient;
   provider?: string;
@@ -150,6 +159,9 @@ export class VibeAcpAdapter implements BackendAdapter {
     if (!isAcpAgentId(request.agentId)) throw new VibeAdapterError(`${request.agentId} is not a Vibe ACP agent`, { agentId: request.agentId });
     let session = this.#sessions.get(request.agentId);
     if (session !== undefined && !session.client.closed && !session.closing) {
+      if (session.mode !== request.permission.mode) {
+        throw new VibeAdapterError("Vibe approval policy changed. Spawn a new agent to change modes.");
+      }
       if (session.turn !== undefined && !session.turn.terminal) {
         throw new VibeAdapterError(`Vibe session ${request.agentId} already has an active turn`, { agentId: request.agentId });
       }
@@ -194,14 +206,57 @@ export class VibeAcpAdapter implements BackendAdapter {
     for (const child of this.#launching) signalProcessGroup(child, "SIGKILL");
   }
 
+  /** Read Vibe's model picker in an empty directory, without prompting or changing any settings. */
+  async picker(signal?: AbortSignal): Promise<{ models: VibeCatalogModel[]; vibe_version?: string }> {
+    signal?.throwIfAborted();
+    const cwd = await mkdtemp(join(tmpdir(), "subagent-vibe-models-"));
+    try {
+      signal?.throwIfAborted();
+      const child = this.#spawnProcess(this.#options.executable ?? "vibe-acp", this.#options.executableArgs ?? [], {
+        cwd, env: { ...process.env, ...this.#options.env, VIBE_DEFAULT_APPROVAL_POLICY: "ask" },
+        shell: false, windowsHide: true, detached: true,
+      });
+      this.#launching.add(child);
+      const stop = () => signalProcessGroup(child, "SIGKILL");
+      signal?.addEventListener("abort", stop, { once: true });
+      try {
+        const client = new AcpClient(child, {
+          onRequest: request => client.respondError(request.id, METHOD_NOT_FOUND, "Discovery only"),
+          onNotification: () => {}, onClose: () => {},
+        });
+        const timeout = this.#options.startupTimeoutMs ?? 12_000;
+        const init = await client.request<{ agentInfo?: { version?: string } }>("initialize", INITIALIZE, timeout);
+        const created = await client.request<Record<string, unknown>>("session/new", { cwd, mcpServers: [] }, timeout);
+        const version = init.agentInfo?.version;
+        return { models: pickerModels(created.configOptions), ...(typeof version === "string" ? { vibe_version: version } : {}) };
+      } finally {
+        signal?.removeEventListener("abort", stop);
+        this.#launching.delete(child);
+        child.stdin.end();
+        signalProcessGroup(child, "SIGTERM");
+        const timer = setTimeout(stop, 1_000).unref();
+        child.once("close", () => clearTimeout(timer));
+      }
+    } finally {
+      await rmdir(cwd).catch(() => {});
+    }
+  }
+
   // ------------------------------------------------------------------ process and session
 
   async #open(request: TurnRequest, resumeSessionId: string | undefined): Promise<AcpSession> {
+    const mode = request.permission.mode ?? "ask";
     const child = this.#spawnProcess(this.#options.executable ?? "vibe-acp", [...(this.#options.executableArgs ?? [])], {
       cwd: request.cwd,
       // The model is per process: ACP's own model option would rewrite the user's global Vibe config.
       // Tool overrides last, so an agent's env cannot reopen what its deny rules need to see.
-      env: { ...vibeEffortEnv(request, { ...process.env, ...this.#options.env, ...request.env }), VIBE_ACTIVE_MODEL: request.model, ...vibeAcpToolEnv(request.permission.deny) },
+      env: {
+        ...vibeEffortEnv(request, { ...process.env, ...this.#options.env, ...request.env }),
+        VIBE_ACTIVE_MODEL: request.model,
+        // A rollout-gated policy may only appear in the picker when already active.
+        VIBE_DEFAULT_APPROVAL_POLICY: mode,
+        ...(mode === "ask" ? vibeAcpToolEnv(request.permission.deny) : {}),
+      },
       shell: false,
       windowsHide: true,
       detached: true,
@@ -219,13 +274,7 @@ export class VibeAcpAdapter implements BackendAdapter {
     });
     const startup = this.#options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
     try {
-      await client.request("initialize", {
-        protocolVersion: 1,
-        // No fs or terminal delegation: Vibe does its own I/O in the session cwd. No elicitation,
-        // so Vibe disables its ask-the-user tool instead of blocking on a question.
-        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-        clientInfo: { name: "subagent-mcp", version: "1" },
-      }, startup);
+      await client.request("initialize", INITIALIZE, startup);
       let sessionId: string;
       let replayed = false;
       if (resumeSessionId === undefined) {
@@ -256,7 +305,18 @@ export class VibeAcpAdapter implements BackendAdapter {
       session ??= this.#newSession(sessionId, request, client, false);
       for (const notification of early) this.#onNotification(session, notification.method, notification.params);
       const control = this.#options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
-      await client.request("session/set_mode", { sessionId, modeId: ASK_MODE }, control);
+      if (request.permission.mode === undefined) {
+        await client.request("session/set_mode", { sessionId, modeId: mode }, control);
+      } else {
+        // set_mode can silently ignore an unavailable policy. Require Vibe to confirm it.
+        const result = await client.request<{ configOptions?: unknown }>("session/set_config_option", {
+          sessionId, configId: "mode", value: mode,
+        }, control);
+        if (!Array.isArray(result?.configOptions) ||
+            !result.configOptions.some(option => isRecord(option) && option.id === "mode" && option.currentValue === mode)) {
+          throw new VibeAdapterError(`Vibe did not confirm approval policy "${mode}"`);
+        }
+      }
       if (request.maxTurns !== undefined) {
         await client.request("session/set_config_option", { sessionId, configId: "max_turns", value: String(request.maxTurns) }, control);
       }
@@ -291,6 +351,7 @@ export class VibeAcpAdapter implements BackendAdapter {
       agentId: `${ACP_AGENT_PREFIX}${sessionId}`,
       sessionId,
       model: request.model,
+      mode: request.permission.mode,
       cwd: request.cwd,
       client,
       permissions: new Map(),
@@ -553,11 +614,35 @@ export class VibeAcpAdapter implements BackendAdapter {
 }
 
 function validateRequest(request: TurnRequest & { readonly prompt: string }): void {
+  validateVibePermission(request.permission, "acp");
   if (typeof request.prompt !== "string" || request.prompt.trim() === "") throw new VibeAdapterError("Vibe requires a non-empty prompt");
   if (typeof request.model !== "string" || request.model.trim() === "") throw new VibeAdapterError("Vibe requires an explicit model alias");
   if (request.vibeMaxPriceUsd !== undefined) {
     throw new VibeAdapterError("vibeMaxPriceUsd is not available over ACP (vibe-acp has no price limit); use the CLI transport for a price cap");
   }
+}
+
+/** Unlike the raw CLI config, the picker resolves model-specific levels for custom aliases. */
+function pickerModels(configOptions: unknown): VibeCatalogModel[] {
+  if (!Array.isArray(configOptions)) return [];
+  const model = configOptions.find(option => option?.id === "model");
+  const thinking = configOptions.find(option => option?.id === "thinking");
+  if (!Array.isArray(model?.options)) return [];
+  return model.options.flatMap((item: unknown) => {
+    if (!isRecord(item) || typeof item.value !== "string" || !item.value) return [];
+    const active = item.value === model.currentValue;
+    const levels = isRecord(item._meta) ? item._meta.thinking_levels : undefined;
+    const offered = Array.isArray(levels) ? levels : active && Array.isArray(thinking?.options)
+      ? thinking.options.map((option: unknown) => isRecord(option) ? option.value : undefined) : [];
+    const valid = offered.filter((level: unknown): level is string => typeof level === "string" && !!level.trim());
+    return [{
+      id: item.value,
+      ...(typeof item.name === "string" ? { name: item.name } : {}),
+      ...(typeof item.description === "string" ? { upstream_model: item.description } : {}),
+      ...(valid.length ? { thinking_levels: valid } : {}),
+      ...(active && typeof thinking?.currentValue === "string" ? { thinking: thinking.currentValue } : {}),
+    }];
+  });
 }
 
 /** A typo'd alias would silently run Vibe's default model: refuse the session instead. */

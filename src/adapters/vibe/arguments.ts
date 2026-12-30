@@ -1,4 +1,4 @@
-import type { PermissionConfig } from "../../config/schema.js";
+import { isVibePermissionMode, type PermissionConfig, type VibePermissionMode } from "../../config/schema.js";
 import { SubagentError } from "../../core/errors.js";
 import type { SpawnRequest } from "../adapter.js";
 
@@ -24,15 +24,15 @@ export const VIBE_READ_ONLY_TOOLS = ["read_file", "grep"] as const;
  */
 export const VIBE_RESTRICTED_AGENT = "ask";
 
-export type VibeProfile = "restricted" | "trusted";
+export type VibeProfile = "restricted" | "trusted" | VibePermissionMode;
 
 export interface VibeArgumentRequest extends Pick<SpawnRequest, "model" | "cwd" | "permission" | "maxTurns" | "timeoutMs" | "vibeMaxTokens" | "vibeMaxPriceUsd"> {
   readonly outputDir: string;
 }
 
-/** Only an explicit `allow` default opts into execution; `escalate` and `deny` run read-only. */
+/** Configs without a native policy retain the original CLI profiles. */
 export function vibeProfile(permission: PermissionConfig): VibeProfile {
-  return permission.default === "allow" ? "trusted" : "restricted";
+  return validateVibePermission(permission) ?? (permission.default === "allow" ? "trusted" : "restricted");
 }
 
 /**
@@ -57,7 +57,7 @@ export function buildVibeArguments(request: VibeArgumentRequest, resumeId?: stri
   if (typeof request.outputDir !== "string" || request.outputDir.trim() === "") {
     throw new VibeAdapterError("Vibe requires an output directory");
   }
-  validateVibePermission(request.permission);
+  const profile = vibeProfile(request.permission);
   const args = [
     "--output", "streaming",
     "--output-dir", request.outputDir,
@@ -71,34 +71,43 @@ export function buildVibeArguments(request: VibeArgumentRequest, resumeId?: stri
   // token_limit / price_limit. --max-price is approximate (Vibe's price table may be stale).
   if (request.vibeMaxTokens !== undefined) args.push("--max-tokens", String(request.vibeMaxTokens));
   if (request.vibeMaxPriceUsd !== undefined) args.push("--max-price", String(request.vibeMaxPriceUsd));
-  if (vibeProfile(request.permission) === "trusted") {
+  if (profile === "trusted") {
     // `--trust` loads the project's .vibe/ config and AGENTS.md. That config can run hooks and MCP
     // servers, which is no wider than what an auto-approved agent can already do in this directory.
     args.push("--auto-approve", "--trust");
-  } else {
+  } else if (profile === "restricted") {
     args.push("--agent", VIBE_RESTRICTED_AGENT);
     for (const tool of VIBE_READ_ONLY_TOOLS) args.push("--enabled-tools", tool);
+  } else {
+    // A native approval policy does not opt into trusting project hooks or MCP servers.
+    args.push("--approval-policy", profile);
   }
   args.push("-p");
   return args;
 }
 
-/**
- * Vibe's CLI enforces one of two whole profiles, not per-command rules. A config that lists
- * allow/deny rules expects enforcement this backend cannot give, so it is refused rather than
- * silently ignored.
- */
-export function validateVibePermission(permission: PermissionConfig): void {
+/** Only ACP in ask mode can route every governed call through the supervisor. */
+export function validateVibePermission(permission: PermissionConfig, transport: "cli" | "acp" = "cli"): VibePermissionMode | undefined {
   if (!permission || !Array.isArray(permission.allow) || !Array.isArray(permission.deny)) {
     throw new VibeAdapterError("Vibe requires resolved permission rules");
   }
-  if (permission.allow.length > 0 || permission.deny.length > 0) {
+  const { mode } = permission;
+  if (mode !== undefined && !isVibePermissionMode(mode)) {
+    throw new VibeAdapterError(`Unsupported Vibe permission.mode "${mode}"`);
+  }
+  if (mode === "auto-approve" && permission.default !== "allow") {
+    throw new VibeAdapterError("Vibe auto-approve requires permission.default: allow");
+  }
+  if (transport === "acp" && mode !== undefined && mode !== "auto-approve" && permission.default === "allow") {
+    throw new VibeAdapterError("Use permission.default: escalate or deny for Vibe ACP approval prompts");
+  }
+  if ((transport === "cli" || (mode !== undefined && mode !== "ask")) && (permission.allow.length || permission.deny.length)) {
     throw new VibeAdapterError(
-      "Vibe CLI cannot enforce per-command permission rules. Leave permission.allow and permission.deny empty and choose " +
-        "permission.default: allow (auto-approve, use a worktree) or escalate/deny (read-only: the ask agent denies writes and shell).",
+      `Vibe ${transport === "cli" ? "CLI" : mode} cannot enforce per-command permission rules. Use vibeTransport: acp with permission.mode: ask or leave both lists empty.`,
       { allow: permission.allow, deny: permission.deny },
     );
   }
+  return mode;
 }
 
 /**

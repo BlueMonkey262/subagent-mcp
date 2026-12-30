@@ -7,6 +7,13 @@ export type PermissionDefault = "allow" | "deny" | "escalate";
 export const CLAUDE_PERMISSION_MODES = ["auto", "manual", "acceptEdits", "plan", "dontAsk", "bypassPermissions"] as const;
 export type ClaudePermissionMode = (typeof CLAUDE_PERMISSION_MODES)[number];
 
+export const VIBE_PERMISSION_MODES = ["ask", "accept-edits", "smart-approve", "auto-approve"] as const;
+export type VibePermissionMode = (typeof VIBE_PERMISSION_MODES)[number];
+
+export function isVibePermissionMode(value: unknown): value is VibePermissionMode {
+  return typeof value === "string" && (VIBE_PERMISSION_MODES as readonly string[]).includes(value);
+}
+
 /** Used when an agent config sets no `permission.mode`. */
 export const DEFAULT_CLAUDE_PERMISSION_MODE: ClaudePermissionMode = "auto";
 
@@ -14,8 +21,8 @@ export interface PermissionConfig {
   readonly allow: readonly string[];
   readonly deny: readonly string[];
   readonly default: PermissionDefault;
-  /** Claude backend only (`--permission-mode`); other backends ignore it. Defaults to auto. */
-  readonly mode?: ClaudePermissionMode;
+  /** Claude permission mode or Vibe approval policy, selected by backend. */
+  readonly mode?: ClaudePermissionMode | VibePermissionMode;
 }
 
 export interface AgentConfig {

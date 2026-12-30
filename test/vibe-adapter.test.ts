@@ -118,10 +118,35 @@ test("buildVibeArguments maps profiles, keeps the prompt off argv, and omits --m
   assert.ok(denied.includes("--enabled-tools"), "deny runs read-only, like escalate");
 });
 
+test("native Vibe policies load from permission.mode and apply on new and resumed CLI runs", async () => {
+  const file = path.join(await tempDir("policies"), "worker.md");
+  const write = (mode: string, backend = "vibe") => writeFile(file,
+    `---\nname: worker\nbackend: ${backend}\ndescription: test\npermission:\n  mode: ${mode}\n---\n`);
+  for (const mode of ["ask", "accept-edits", "smart-approve", "auto-approve"]) {
+    await write(mode);
+    const agent = await loadAgentConfig(file);
+    assert.equal(agent.permission.mode, mode);
+    assert.equal(agent.permission.default, mode === "auto-approve" ? "allow" : "escalate");
+    for (const resume of [undefined, "session"]) {
+      const args = buildVibeArguments({ model: "m", cwd: "/w", permission: agent.permission, outputDir: "/o" }, resume);
+      assert.deepEqual(args.slice(-3), ["--approval-policy", mode, "-p"]);
+      assert.ok(!args.some(arg => ["--trust", "--auto-approve", "--enabled-tools", "--agent"].includes(arg)));
+    }
+    const registry = new ConfigRegistry([agent], { claude: [{ name: "m" }], codex: [], opencode: [], cursor: [], antigravity: [], copilot: [], vibe: [] });
+    assert.throws(() => registry.resolveAgent({ agent: "worker", backend: "claude", model: "m" }), /permission.mode/);
+  }
+  await write("acceptEdits");
+  await assert.rejects(loadAgentConfig(file), /permission.mode.*smart-approve/);
+  await write("smart-approve", "claude");
+  await assert.rejects(loadAgentConfig(file), /permission.mode.*acceptEdits/);
+});
+
 test("permission rules Vibe cannot enforce are refused, not ignored", () => {
   for (const permission of [
     { allow: [], deny: ["Bash(sudo:*)"], default: "allow" as const },
     { allow: ["Bash(npm test)"], deny: [], default: "escalate" as const },
+    { ...escalate, mode: "smart-approve" as const, deny: ["Write"] },
+    { ...escalate, mode: "auto-approve" as const },
   ]) {
     assert.throws(() => buildVibeArguments({ model: "m", cwd: "/w", permission, outputDir: "/o" }), VibeAdapterError);
   }

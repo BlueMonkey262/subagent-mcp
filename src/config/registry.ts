@@ -16,6 +16,8 @@ import { BACKENDS, isBackend, type Backend } from "../core/types.js";
 import { OPEN_POLICY, parseBackendList, parsePatternList, type ModelPolicy } from "../core/model-policy.js";
 import {
   CLAUDE_PERMISSION_MODES,
+  VIBE_PERMISSION_MODES,
+  isVibePermissionMode,
   type AgentConfig,
   type Allowance,
   type ClaudePermissionMode,
@@ -184,6 +186,9 @@ export class ConfigRegistry implements AgentConfigSource {
         throw new ConfigurationError(`Unsupported Vibe effort "${reasoningEffort}" for ${model}. Choose ${modelEntry.thinkingLevels.join(", ")}.`);
       }
     }
+    if (agent.permission.mode !== undefined && isVibePermissionMode(agent.permission.mode) !== (backend === "vibe")) {
+      throw new ConfigurationError(`Agent "${agent.name}" cannot use permission.mode "${agent.permission.mode}" on ${backend}`);
+    }
     if (backend !== "vibe" && agent.vibeTransport !== undefined) {
       throw new ConfigurationError(
         `Agent "${agent.name}" sets vibeTransport, which only applies to the Vibe backend; it cannot run on ${backend}`,
@@ -330,7 +335,7 @@ export async function loadAgentConfig(path: string): Promise<AgentConfig> {
   const description = requiredString(value, "description", path);
   const maxTurns = optionalPositiveInteger(value, "maxTurns", path);
   const timeout = optionalPositiveInteger(value, "timeout", path);
-  const permission = parsePermission(value["permission"], path);
+  const permission = parsePermission(value["permission"], path, backendValue);
   const worktreeSetup = value['worktreeSetup'];
   if (worktreeSetup !== undefined && (!Array.isArray(worktreeSetup) || worktreeSetup.some(command => typeof command !== 'string' || !command.trim()))) throw new ConfigurationError(`worktreeSetup must be an array of commands in ${path}`);
   const env = parseStringMap(value["env"], `${path}: env`);
@@ -420,17 +425,23 @@ function parseModelEntries(value: unknown, path: string, backend: Backend, fallb
   return entries;
 }
 
-function parsePermission(value: unknown, path: string): PermissionConfig {
+function parsePermission(value: unknown, path: string, backend: Backend): PermissionConfig {
   if (value === undefined) return { allow: [], deny: [], default: "escalate" };
   if (!isRecord(value)) throw new ConfigurationError(`${path}: permission must be an object`);
   const allow = stringArray(value["allow"], `${path}: permission.allow`);
   const deny = stringArray(value["deny"], `${path}: permission.deny`);
-  const defaultValue = value["default"] ?? "escalate";
+  const mode = value["mode"];
+  const defaultValue = value["default"] ?? (mode === "auto-approve" ? "allow" : "escalate");
   if (!isPermissionDefault(defaultValue)) {
     throw new ConfigurationError(`${path}: permission.default must be allow, deny, or escalate`);
   }
-  const mode = value["mode"];
   if (mode === undefined) return { allow, deny, default: defaultValue };
+  if (backend === "vibe") {
+    if (!isVibePermissionMode(mode)) {
+      throw new ConfigurationError(`${path}: permission.mode must be one of ${VIBE_PERMISSION_MODES.join(", ")}`);
+    }
+    return { allow, deny, default: defaultValue, mode };
+  }
   if (!isClaudePermissionMode(mode)) {
     throw new ConfigurationError(`${path}: permission.mode must be one of ${CLAUDE_PERMISSION_MODES.join(", ")}`);
   }

@@ -15,6 +15,7 @@ interface ExecutionMeta {
   checkpointAt?: string;
   worktree?: Worktree;
   permission?: PermissionConfig;
+  vibePermissionMode?: PermissionConfig["mode"];
   schema?: Record<string, unknown>;
   structured?: unknown;
   validation_errors?: unknown;
@@ -613,9 +614,18 @@ export class Supervisor {
       });
       const offered = new Set(models.map((model) => model.id));
       const roster = this.#registry.listModels(adapter.backend) as readonly ModelEntry[];
+      // The roster controls which overrides the operator allows. Show drift without widening it.
+      const mismatches = adapter.backend === "vibe" && info.source === "vibe-acp model picker" ? roster.flatMap(entry => {
+        const levels = models.find(model => model.id === entry.name)?.thinking_levels;
+        if (!entry.thinkingLevels || !Array.isArray(levels)) return [];
+        const configured = entry.thinkingLevels;
+        if (configured.every(level => levels.includes(level)) && levels.every(level => configured.includes(level))) return [];
+        return [{ model: entry.name, configured, offered: levels }];
+      }) : [];
       // Entries routed to a custom provider (e.g. endpoint models) are outside the backend's own catalog.
       const missing = roster.filter((entry) => entry.provider === undefined && !offered.has(entry.name)).map((entry) => entry.name);
-      return { ...info, models, ...(missing.length === 0 ? {} : { roster_not_offered: missing }) };
+      return { ...info, models, ...(missing.length === 0 ? {} : { roster_not_offered: missing }),
+        ...(mismatches.length ? { roster_effort_mismatches: mismatches } : {}) };
     } catch (error) {
       return { error: error instanceof Error ? error.message : String(error) };
     } finally {
@@ -730,6 +740,12 @@ export class Supervisor {
     const configs = await Promise.all(this.#registry.listAgents().map(async config => {
       const base = { name: config.name, source_path: config.sourcePath,
         backend: config.backend, model: config.model, effort: config.reasoningEffort, capabilities: capabilities(config.backend),
+        ...(config.backend === "vibe" ? {
+          vibe_transport: config.vibeTransport ?? "cli",
+          permission_mode: config.permission.mode ?? (config.vibeTransport === "acp" ? "ask" :
+            config.permission.default === "allow" ? "auto-approve" : "read-only"),
+          permission_default: config.permission.default,
+        } : {}),
         ...(config.antigravityAgent === undefined ? {} : { antigravity_agent: config.antigravityAgent }),
         ...(config.antigravityAgentFile === undefined ? {} : { antigravity_agent_file: config.antigravityAgentFile }),
         ...this.#configBlock(config.backend, config.model) };
@@ -1220,6 +1236,7 @@ export class Supervisor {
       const name = picked.name;
       const record: AgentRecord = {
         meta: { turn: 1, history: [], notify, ...(input.codexThread ? { codexThread: input.codexThread } : {}), ...(input.permission ? { permission } : {}), ...(worktree ? { worktree } : {}),
+          ...(resolved.backend === "vibe" && permission.mode ? { vibePermissionMode: permission.mode } : {}),
           ...(input.group_id ? { group_id: input.group_id } : {}),
           ...(input.ensemble ? { ensemble: { id: input.ensemble.id, role: input.ensemble.role } } : {}),
           ...(input.result_schema ? { schema: input.result_schema } : {}),
@@ -1392,6 +1409,9 @@ export class Supervisor {
       resume: true,
       ...(effort === undefined ? {} : { reasoningEffort: effort }),
     });
+    if (record.backend === "vibe" && resolved.permission.mode !== record.meta.vibePermissionMode) {
+      throw new SupervisorError("The Vibe approval policy changed since this agent started. Spawn a new agent with the current configuration.");
+    }
     if (record.backend === "vibe" && resolved.reasoningEffort !== record.effort) {
       throw new SupervisorError("Vibe thinking changed in the agent definition. Spawn a new session.");
     }

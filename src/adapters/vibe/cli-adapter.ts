@@ -30,8 +30,7 @@ import { parseVibeExport, parseVibeStreamEntry, vibeTerminal, type VibeCatalogMo
  * unreadable export is an infrastructure failure, never a success.
  *
  * Headless Vibe cannot ask the host to approve a tool call; it denies any call that would need
- * approval. `permission.default: allow` runs `--auto-approve`; anything else runs the builtin `ask`
- * agent with only read-only tools enabled (see arguments.ts).
+ * approval. See arguments.ts for native approval policies and legacy profiles.
  */
 
 const DEFAULT_INIT_TIMEOUT_MS = 90_000;
@@ -65,7 +64,7 @@ export interface VibeCliAdapterOptions {
   readonly keepOutputDirs?: boolean;
   /**
    * Where to remember the model catalog from the latest export, so `list_models` can show Vibe's
-   * aliases after a host restart. Vibe has no command that lists them without a run.
+   * prices and providers after a host restart.
    */
   readonly catalogCachePath?: string;
 }
@@ -448,7 +447,7 @@ export class VibeCliAdapter implements BackendAdapter {
   async providerInfo(): Promise<ProviderInfo> {
     await this.#loadCatalog();
     if (this.#catalog === undefined) {
-      return { source: "none", note: "Vibe reports its model aliases only in a run's export; none has been seen yet. Spawn any Vibe agent once to populate this." };
+      return { source: "none", note: "No Vibe CLI export cached. Run a Vibe CLI agent to populate the cache." };
     }
     return {
       source: "latest run export",

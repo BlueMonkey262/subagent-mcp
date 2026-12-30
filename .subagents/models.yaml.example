@@ -122,10 +122,18 @@ models:
 
   vibe:
     # Mistral Vibe model aliases. Vibe keeps its own login (`vibe --setup`) and model table; these
-    # fields below enable session effort. Match the provider, upstream model and levels to your CLI export.
-    - name: mistral-medium-3.5
+    # fields enable session effort. Match thinkingLevels to live.models[].thinking_levels in list_models.
+    - name: mistral-5-0-flash
       provider: mistral
-      upstreamModel: mistral-vibe-cli-latest
+      upstreamModel: mistral-5-0-flash
+      thinkingLevels: [low, high, max]
+    - name: mistral-5-0-nano
+      provider: mistral
+      upstreamModel: mistral-5-0-nano
+      thinkingLevels: [low, high, max]
+    - name: mistral-medium-latest
+      provider: mistral
+      upstreamModel: mistral-medium-latest
       thinkingLevels: ["off", high]
       description: Mistral Medium 3.5 alias through Vibe (plan or API key)
     - name: zai-glm-5-3-flash

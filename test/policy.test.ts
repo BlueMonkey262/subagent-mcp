@@ -50,6 +50,18 @@ test("writes inside cwd are cheaply allowed, but deny rules remain authoritative
   );
 });
 
+test("explicit Vibe policies honor the fallback for prompts left by Vibe", () => {
+  const write = request({ backend: "vibe", toolName: "Write", command: undefined, input: { file_path: "src/new.ts" } });
+  const smart = { ...escalation, mode: "smart-approve" } as const;
+  assert.equal(evaluateApprovalPolicy(write, escalation).decision, "allow");
+  assert.equal(evaluateApprovalPolicy(write, smart).decision, "escalate");
+  assert.equal(evaluateApprovalPolicy(write, { ...smart, default: "deny" }).decision, "deny");
+  const shell = request({ backend: "vibe", command: "npm test extra" });
+  assert.equal(evaluateApprovalPolicy(shell, smart, { sessionRules: new Set(["Bash(npm test:*)"]) }).decision, "escalate");
+  const dangerous = request({ backend: "vibe", command: "rm -rf build" });
+  assert.equal(evaluateApprovalPolicy(dangerous, { ...smart, default: "deny" }).decision, "deny");
+});
+
 test("ambiguous shell effects escalate even under a permissive default", () => {
   const allowAll: PermissionConfig = { allow: [], deny: [], default: "allow" };
   for (const risky of [

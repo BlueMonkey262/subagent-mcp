@@ -24,7 +24,8 @@ const advisoryExamples = [
 ] as const;
 
 test("every backend prompt define the advisory authority boundary", async () => {
-  const contents = await Promise.all(promptFiles.map(async (file) => [
+  const templates = [...promptFiles, ".subagents/vibe-smart.md.example", ".subagents/vibe-edits.md.example"];
+  const contents = await Promise.all(templates.map(async (file) => [
     file,
     await readFile(join(root, file), "utf8"),
   ] as const));
@@ -34,6 +35,7 @@ test("every backend prompt define the advisory authority boundary", async () => 
     assert.match(content, /not an?\s+(?:automatically\s+)?verified fact/i, `${file} must reject automatic fact status`);
     assert.match(content, /Only .*operator/i, `${file} must reserve task rules for the operator`);
     assert.match(content, /evidence/i, `${file} must include evidence-first guidance`);
+    if (file.startsWith(".subagents/vibe-")) continue; // The short Vibe prompts omit the example list.
     for (const example of advisoryExamples) {
       assert.ok(content.includes(example), `${file} is missing approved example: ${example}`);
     }

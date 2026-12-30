@@ -42,16 +42,25 @@ export function evaluateApprovalPolicy(
   if (deniedBy !== undefined) {
     return { decision: "deny", source: "static_deny", reason: `Matched deny rule ${deniedBy}`, fingerprint };
   }
+  const nativeVibe = request.backend === "vibe" && permission.mode !== undefined;
+  const allowedBy = matchingRule(permission.allow, request);
+  if (nativeVibe && permission.default === "deny" && allowedBy === undefined) {
+    return { decision: "deny", source: "default", reason: "Vibe approval default is deny", fingerprint };
+  }
   if (context.sessionFingerprints?.has(fingerprint)) {
     return { decision: "allow", source: "session", reason: "Matched a parent-approved session rule", fingerprint };
   }
-  const allowedBy = matchingRule(permission.allow, request);
   if (allowedBy !== undefined) {
     return { decision: "allow", source: "static_allow", reason: `Matched allow rule ${allowedBy}`, fingerprint };
   }
   const danger = dangerousReason(request);
   if (danger !== undefined) {
     return { decision: "escalate", source: "heuristic", reason: danger, fingerprint };
+  }
+  // Vibe has already evaluated this call. A broader session rule or an in-tree path
+  // must not turn its remaining approval prompt into an automatic allow.
+  if (nativeVibe) {
+    return { decision: permission.default, source: "default", reason: `Vibe approval default is ${permission.default}`, fingerprint };
   }
   const sessionRule = context.sessionRules && matchingRule([...context.sessionRules], request);
   if (sessionRule !== undefined) {
