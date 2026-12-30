@@ -10,8 +10,9 @@ export interface SpawnRequest {
   readonly description: string;
   /** Always resolved and roster-validated before reaching an adapter. */
   readonly model: string;
-  /** From the matching roster entry's `provider`. Only Codex honors this. */
+  /** From the matching roster entry's `provider`. Used by Codex and Vibe. */
   readonly modelProvider?: string;
+  readonly vibeUpstreamModel?: string;
   /** Antigravity custom-agent name. Only Antigravity honors this. */
   readonly antigravityAgent?: string;
   /** Antigravity explicit definition file (`antigravityAgentFile`); seeded from its template if missing. */
@@ -29,8 +30,8 @@ export interface SpawnRequest {
   readonly vibeMaxPriceUsd?: number;
   /**
    * Reasoning effort (e.g. "low"/"medium"/"high"/"xhigh"/"max"). Claude maps it to `--effort` at
-   * launch; Codex, Antigravity and Copilot apply it per turn. The registry rejects it for OpenCode and
-   * Cursor before an adapter sees it (Cursor folds effort into the model name).
+   * launch; Codex, Antigravity and Copilot apply it per turn. OpenCode v2 uses variants. Vibe fixes
+   * thinking at spawn. Cursor folds effort into the model name.
    */
   readonly reasoningEffort?: string;
 }
@@ -41,8 +42,9 @@ export interface ResumeRequest {
   readonly cwd: string;
   /** The persisted model is explicit on resume too; adapters must never infer one. */
   readonly model: string;
-  /** From the matching roster entry's `provider`. Only Codex honors this. */
+  /** From the matching roster entry's `provider`. Used by Codex and Vibe. */
   readonly modelProvider?: string;
+  readonly vibeUpstreamModel?: string;
   /** Antigravity custom-agent name. Only Antigravity honors this. */
   readonly antigravityAgent?: string;
   /** Antigravity explicit definition file (`antigravityAgentFile`); seeded from its template if missing. */
@@ -59,8 +61,8 @@ export interface ResumeRequest {
   readonly vibeMaxPriceUsd?: number;
   /**
    * Reasoning effort (e.g. "low"/"medium"/"high"/"xhigh"/"max"). Claude maps it to `--effort` at
-   * launch; Codex, Antigravity and Copilot apply it per turn. The registry rejects it for OpenCode and
-   * Cursor before an adapter sees it (Cursor folds effort into the model name).
+   * launch; Codex, Antigravity and Copilot apply it per turn. OpenCode v2 uses variants. Vibe fixes
+   * thinking at spawn. Cursor folds effort into the model name.
    */
   readonly reasoningEffort?: string;
 }
@@ -121,6 +123,7 @@ export interface BackendAdapter {
 
 /** A model the backend reports as runnable, as `provider/model` (OpenCode) or the backend's own id. */
 export interface ProviderModel {
+  readonly variants?: readonly string[];
   readonly id: string;
   readonly [key: string]: unknown;
 }

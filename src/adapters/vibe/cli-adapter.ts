@@ -11,7 +11,7 @@ import type { AgentEvent, NewAgentEvent, NormalizedEventData, NormalizedEventTyp
 import { signalProcessGroup } from "../../process-group.js";
 import { scanChildOutput } from "../../safety/output.js";
 import type { AdapterTurn, BackendAdapter, EventOptions, ProviderInfo, ResumeRequest, SpawnRequest } from "../adapter.js";
-import { buildVibeArguments, composeVibePrompt, VibeAdapterError } from "./arguments.js";
+import { buildVibeArguments, composeVibePrompt, VibeAdapterError, vibeEffortEnv } from "./arguments.js";
 import { parseVibeExport, parseVibeStreamEntry, vibeTerminal, type VibeCatalogModel, type VibeExport, type VibeStreamItem } from "./parser.js";
 
 /**
@@ -30,8 +30,7 @@ import { parseVibeExport, parseVibeStreamEntry, vibeTerminal, type VibeCatalogMo
  * unreadable export is an infrastructure failure, never a success.
  *
  * Headless Vibe cannot ask the host to approve a tool call; it denies any call that would need
- * approval. `permission.default: allow` runs `--auto-approve`; anything else runs the builtin `ask`
- * agent with only read-only tools enabled (see arguments.ts).
+ * approval. See arguments.ts for native approval policies and legacy profiles.
  */
 
 const DEFAULT_INIT_TIMEOUT_MS = 90_000;
@@ -65,7 +64,7 @@ export interface VibeCliAdapterOptions {
   readonly keepOutputDirs?: boolean;
   /**
    * Where to remember the model catalog from the latest export, so `list_models` can show Vibe's
-   * aliases after a host restart. Vibe has no command that lists them without a run.
+   * prices and providers after a host restart.
    */
   readonly catalogCachePath?: string;
 }
@@ -98,6 +97,7 @@ interface VibeSession {
   agentId?: string;
   /** The alias this session runs (fixed at creation; resumed turns pass it explicitly). */
   readonly model: string;
+  readonly effort?: string;
   readonly expectedAgentId?: string;
   readonly child: ChildProcessWithoutNullStreams;
   readonly outputDir: string;
@@ -187,12 +187,13 @@ export class VibeCliAdapter implements BackendAdapter {
   }
 
   async #launch(
-    request: Pick<SpawnRequest, "model" | "cwd" | "permission" | "env" | "maxTurns" | "timeoutMs" | "vibeMaxTokens" | "vibeMaxPriceUsd">,
+    request: Pick<SpawnRequest, "model" | "modelProvider" | "vibeUpstreamModel" | "reasoningEffort" | "cwd" | "permission" | "env" | "maxTurns" | "timeoutMs" | "vibeMaxTokens" | "vibeMaxPriceUsd">,
     prompt: string,
     expectedAgentId?: string,
   ): Promise<VibeSession> {
     // Validate before creating anything on disk.
     buildVibeArguments({ ...request, outputDir: "-" }, expectedAgentId);
+    const env = vibeEffortEnv(request, { ...process.env, ...this.#options.env, ...request.env });
     const outputDir = await mkdtemp(join(this.#options.outputRoot, "subagent-vibe-"));
     let args: string[];
     try {
@@ -203,7 +204,7 @@ export class VibeCliAdapter implements BackendAdapter {
     }
     const child = this.#spawnProcess(this.#options.executable, [...(this.#options.executableArgs ?? []), ...args], {
       cwd: request.cwd,
-      env: { ...process.env, ...this.#options.env, ...request.env },
+      env,
       shell: false,
       windowsHide: true,
       // Own process group, so a stop that Vibe does not honor can still reap its app-server and tools.
@@ -211,6 +212,7 @@ export class VibeCliAdapter implements BackendAdapter {
     });
     const session: VibeSession = {
       model: request.model,
+      ...(request.reasoningEffort === undefined ? {} : { effort: request.reasoningEffort }),
       ...(expectedAgentId === undefined ? {} : { expectedAgentId }),
       child,
       outputDir,
@@ -428,6 +430,12 @@ export class VibeCliAdapter implements BackendAdapter {
     const model = exported.activeModel ?? session.model;
     const provider = (exported.catalog ?? this.#catalog?.models)?.find((entry) => entry.id === model)?.provider;
     const usage = exported.usage === undefined || provider === undefined ? exported.usage : { ...exported.usage, provider };
+    if (terminal.status === "completed" && session.effort !== undefined &&
+        (model !== session.model || exported.catalog?.find(entry => entry.id === model)?.thinking !== session.effort)) {
+      this.#emit(session, "error", { code: "VIBE_EFFORT_MISMATCH", message: `Vibe did not confirm ${session.model} thinking "${session.effort}" in its export`, fatal: true });
+      this.#completeTurn(session, "failed", turn.lastAssistantText, usage);
+      return;
+    }
     // Partial output is kept whatever the outcome.
     this.#completeTurn(session, terminal.status, turn.lastAssistantText, usage);
   }
@@ -439,7 +447,7 @@ export class VibeCliAdapter implements BackendAdapter {
   async providerInfo(): Promise<ProviderInfo> {
     await this.#loadCatalog();
     if (this.#catalog === undefined) {
-      return { source: "none", note: "Vibe reports its model aliases only in a run's export; none has been seen yet. Spawn any Vibe agent once to populate this." };
+      return { source: "none", note: "No Vibe CLI export cached. Run a Vibe CLI agent to populate the cache." };
     }
     return {
       source: "latest run export",

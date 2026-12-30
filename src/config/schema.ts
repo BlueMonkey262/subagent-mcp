@@ -7,6 +7,13 @@ export type PermissionDefault = "allow" | "deny" | "escalate";
 export const CLAUDE_PERMISSION_MODES = ["auto", "manual", "acceptEdits", "plan", "dontAsk", "bypassPermissions"] as const;
 export type ClaudePermissionMode = (typeof CLAUDE_PERMISSION_MODES)[number];
 
+export const VIBE_PERMISSION_MODES = ["ask", "accept-edits", "smart-approve", "auto-approve"] as const;
+export type VibePermissionMode = (typeof VIBE_PERMISSION_MODES)[number];
+
+export function isVibePermissionMode(value: unknown): value is VibePermissionMode {
+  return typeof value === "string" && (VIBE_PERMISSION_MODES as readonly string[]).includes(value);
+}
+
 /** Used when an agent config sets no `permission.mode`. */
 export const DEFAULT_CLAUDE_PERMISSION_MODE: ClaudePermissionMode = "auto";
 
@@ -14,8 +21,8 @@ export interface PermissionConfig {
   readonly allow: readonly string[];
   readonly deny: readonly string[];
   readonly default: PermissionDefault;
-  /** Claude backend only (`--permission-mode`); other backends ignore it. Defaults to auto. */
-  readonly mode?: ClaudePermissionMode;
+  /** Claude permission mode or Vibe approval policy, selected by backend. */
+  readonly mode?: ClaudePermissionMode | VibePermissionMode;
 }
 
 export interface AgentConfig {
@@ -26,8 +33,7 @@ export interface AgentConfig {
   readonly model?: string;
   /**
    * Pinned when present. Claude, Codex, Antigravity, and Copilot honor supported effort levels.
-   * OpenCode and Cursor reject it: OpenCode has no effort parameter, and Cursor folds effort
-   * into the model id.
+   * OpenCode v2 uses variants, Vibe uses session thinking, and Cursor uses model IDs.
    */
   readonly reasoningEffort?: string;
   /** Antigravity-only custom-agent name, passed to `agy --agent`. */
@@ -59,15 +65,16 @@ export interface AgentConfig {
 export interface ModelEntry {
   /** Exact value accepted by a spawn call and passed to the backend. */
   readonly name: string;
-  /** Actual model id behind an endpoint alias; absent for ordinary roster entries. */
+  readonly defaultEffort?: string;
+  readonly thinkingLevels?: readonly string[];
+  /** Actual model id behind a Vibe or endpoint alias; absent for ordinary roster entries. */
   readonly upstreamModel?: string;
   /** Provider/backend version identifier for non-stationary routing records. */
   readonly version?: string;
   readonly description?: string;
   /**
    * Backend-specific model-provider override (Codex's `modelProvider` on `thread/start` /
-   * `thread/resume`, resolved against `~/.codex/config.toml`'s `[model_providers.*]`). Other
-   * backends ignore it.
+   * `thread/resume`, resolved against `~/.codex/config.toml`'s `[model_providers.*]`). Vibe uses it to identify the alias when setting thinking.
    */
   readonly provider?: string;
 }
@@ -119,6 +126,7 @@ export interface ModelConcurrencyRule {
 
 export interface ResolvedAgentConfig extends Omit<AgentConfig, "model"> {
   readonly model: string;
-  /** From the matching roster entry's `provider`. Only Codex honors this. */
+  /** From the matching roster entry's `provider`. Used by Codex and Vibe. */
   readonly modelProvider?: string;
+  readonly vibeUpstreamModel?: string;
 }

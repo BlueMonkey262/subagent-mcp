@@ -22,6 +22,7 @@ const outputDir = optionValue("--output-dir");
 const resumed = optionValue("--resume");
 const sessionId = resumed ?? process.env.VIBE_FIXTURE_SESSION_ID ?? "44444444-4444-4444-8444-444444444444";
 const model = optionValue("--model");
+const overrides = JSON.parse(process.env.VIBE_MODELS ?? "{}");
 const prompt = readFileSync(0, "utf8");
 const turnId = `turn-${process.pid}`;
 let entryCount = 0;
@@ -78,7 +79,7 @@ function writeExport(outcome, exitCode, extra = {}) {
           input_price: 1.5, output_price: 7.5, cached_input_price: 0.15, thinking: "high", thinking_levels: ["off", "high"], supports_images: true, max_context_length: 262144, max_output_tokens: null },
         "zai-glm-5-3-flash": { name: "zai-glm-5-3-flash-vibe-free", provider: "mistral", alias: "zai-glm-5-3-flash", input_price: 0.0, output_price: 0.0 },
       },
-    } : {},
+    } : { active_model: model ?? "", models: overrides },
     schema_version: 1,
     vibe_version: "3.1.2",
     journal_dir: "session",

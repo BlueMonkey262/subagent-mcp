@@ -62,7 +62,7 @@ test("the export's catalog and active model are parsed", () => {
 test("Vibe turns carry their provider, and list_models discovery survives a restart via the catalog cache", async () => {
   const cwd = await tempDir("catalog");
   const cache = path.join(cwd, "memory", "vibe-models.json");
-  const make = () => new VibeAdapter({ executable: process.execPath, executableArgs: [fixture], initTimeoutMs: 3_000, interruptGraceMs: 500, outputRoot: cwd, catalogCachePath: cache });
+  const make = () => new VibeAdapter({ executable: process.execPath, executableArgs: [fixture], initTimeoutMs: 3_000, interruptGraceMs: 500, outputRoot: cwd, acp: { executable: path.join(cwd, "missing-acp") }, catalogCachePath: cache });
   const adapter = make();
   try {
     assert.equal((await adapter.providerInfo()).models, undefined, "nothing is reported before any run");
@@ -81,6 +81,35 @@ test("Vibe turns carry their provider, and list_models discovery survives a rest
   const info = await restarted.providerInfo();
   assert.equal(info.source, "latest run export");
   assert.equal((info.models ?? []).length, 2);
+});
+
+test("live Vibe discovery uses per-alias picker levels, retains export prices and flags roster drift without a turn", async () => {
+  const cwd = await tempDir("picker");
+  const log = path.join(cwd, "log.jsonl");
+  const cache = path.join(cwd, "catalog.json");
+  const generic = ["off", "low", "medium", "high", "max"];
+  await writeFile(cache, JSON.stringify({ seen_at: "2026-12-12", models: [
+    { id: "mistral-5-flash", upstream_model: "mistral-5-0-flash", provider: "mistral", thinking_levels: generic, thinking: "low", cost_per_mtok: { input: 1 } },
+    { id: "custom", upstream_model: "old", provider: "other", thinking: "off" },
+  ] }));
+  const adapter = new VibeAdapter({ catalogCachePath: cache, acp: {
+    executable: process.execPath, executableArgs: [path.join(process.cwd(), "test", "vibe-acp-fixture.mjs")],
+    env: { VIBE_ACP_FIXTURE_LOG: log },
+  } });
+  const roster: ModelRoster = { claude: [], codex: [], opencode: [], cursor: [], antigravity: [], copilot: [], vibe: [
+    { name: "mistral-5-flash", thinkingLevels: generic }, { name: "mistral-medium-3.5", thinkingLevels: ["high", "off"] },
+  ] };
+  const supervisor = new Supervisor({ registry: new ConfigRegistry([], roster), adapters: new AdapterRegistry([adapter]), cwd });
+  const local = await supervisor.listModels("vibe", false);
+  assert.deepEqual(local.models, roster.vibe);
+  const { live } = await supervisor.listModels("vibe") as { live: { models: Record<string, unknown>[]; roster_effort_mismatches: unknown } };
+  assert.deepEqual(live.models.find(model => model.id === "mistral-5-flash"), {
+    id: "mistral-5-flash", upstream_model: "mistral-5-0-flash", provider: "mistral", thinking_levels: ["low", "high", "max"],
+    thinking: "high", cost_per_mtok: { input: 1 },
+  });
+  assert.deepEqual(live.models.find(model => model.id === "custom"), { id: "custom", upstream_model: "upstream", thinking_levels: ["off", "xhigh", "special"] });
+  assert.deepEqual(live.roster_effort_mismatches, [{ model: "mistral-5-flash", configured: generic, offered: ["low", "high", "max"] }]);
+  assert.deepEqual((await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line).method), ["initialize", "session/new"]);
 });
 
 // ------------------------------------------------------------------ usage by provider

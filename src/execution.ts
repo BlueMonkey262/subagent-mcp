@@ -6,7 +6,7 @@ import { access, copyFile, lstat, mkdir, readlink, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { Ajv } from 'ajv';
 import type { Backend } from './core/types.js';
-import type { PermissionConfig } from './config/schema.js';
+import { VIBE_PERMISSION_MODES, type PermissionConfig } from './config/schema.js';
 const exec = promisify(execFile);
 export const validator = new Ajv({ allErrors: true, strict: true });
 export interface Worktree {
@@ -37,9 +37,16 @@ export async function removeWorktree(tree: Worktree): Promise<void> {
   // Keep the branch: it can contain completed work even when the worktree is clean.
 }
 export function capabilities(backend: Backend) {
-  return { effort_values: backend === 'opencode' || backend === 'cursor' || backend === 'vibe' ? [] : backend === 'antigravity' ? ['low','medium','high'] : ['low','medium','high','xhigh','max'],
-    effort_alternative: backend === 'cursor' ? 'Select a model ID that includes effort' : backend === 'opencode' ? 'Use a provider/model variant; no verified effort mapping is available'
-      : backend === 'vibe' ? 'Select a Vibe model alias whose config.toml entry sets the thinking level' : null,
+  const perModel = backend === 'opencode' || backend === 'vibe';
+  return {
+    effort_values: perModel || backend === 'cursor' ? [] : backend === 'antigravity' ? ['low','medium','high'] : ['low','medium','high','xhigh','max'],
+    ...(perModel ? {
+      effort_source: backend === 'opencode' ? 'live.models[].variants' : 'models[].thinkingLevels',
+      effort_scope: backend === 'opencode' ? 'turn' : 'session',
+    } : {}),
+    effort_alternative: backend === 'cursor' ? 'Select a model ID that includes effort' : backend === 'opencode' ? 'Use an OpenCode v2 model variant from live discovery. Changes may invalidate the prompt cache.'
+      : backend === 'vibe' ? 'Choose a roster thinkingLevels value at spawn. Check live.models[].thinking_levels for Vibe’s picker. Fixed for the session.' : null,
+    ...(backend === 'vibe' ? { permission_modes: VIBE_PERMISSION_MODES } : {}),
     permission_restrictions: backend === 'claude', structured_output: 'validated_json', filesystem_boundary_enforced: false, usage: 'when_reported' };
 }
 export function restrictPermission(base: PermissionConfig, restriction?: PermissionConfig): PermissionConfig {

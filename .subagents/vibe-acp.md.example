@@ -2,10 +2,11 @@
 name: vibe-acp
 backend: vibe
 vibeTransport: acp
-description: Mistral Vibe subagent over ACP, with approvals. Every file write, edit and shell command Vibe wants to run is checked against this config's permission rules, and anything they do not settle comes to you through resolve_approval. Use isolation worktree for changes.
+description: Vibe sends writes, edits and shell commands through the approval bridge. Use this profile for per-command allow and deny rules.
 maxTurns: 40
 timeout: 1200
 permission:
+  mode: ask
   allow: []
   deny: []
   default: escalate

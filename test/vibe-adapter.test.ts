@@ -118,10 +118,35 @@ test("buildVibeArguments maps profiles, keeps the prompt off argv, and omits --m
   assert.ok(denied.includes("--enabled-tools"), "deny runs read-only, like escalate");
 });
 
+test("native Vibe policies load from permission.mode and apply on new and resumed CLI runs", async () => {
+  const file = path.join(await tempDir("policies"), "worker.md");
+  const write = (mode: string, backend = "vibe") => writeFile(file,
+    `---\nname: worker\nbackend: ${backend}\ndescription: test\npermission:\n  mode: ${mode}\n---\n`);
+  for (const mode of ["ask", "accept-edits", "smart-approve", "auto-approve"]) {
+    await write(mode);
+    const agent = await loadAgentConfig(file);
+    assert.equal(agent.permission.mode, mode);
+    assert.equal(agent.permission.default, mode === "auto-approve" ? "allow" : "escalate");
+    for (const resume of [undefined, "session"]) {
+      const args = buildVibeArguments({ model: "m", cwd: "/w", permission: agent.permission, outputDir: "/o" }, resume);
+      assert.deepEqual(args.slice(-3), ["--approval-policy", mode, "-p"]);
+      assert.ok(!args.some(arg => ["--trust", "--auto-approve", "--enabled-tools", "--agent"].includes(arg)));
+    }
+    const registry = new ConfigRegistry([agent], { claude: [{ name: "m" }], codex: [], opencode: [], cursor: [], antigravity: [], copilot: [], vibe: [] });
+    assert.throws(() => registry.resolveAgent({ agent: "worker", backend: "claude", model: "m" }), /permission.mode/);
+  }
+  await write("acceptEdits");
+  await assert.rejects(loadAgentConfig(file), /permission.mode.*smart-approve/);
+  await write("smart-approve", "claude");
+  await assert.rejects(loadAgentConfig(file), /permission.mode.*acceptEdits/);
+});
+
 test("permission rules Vibe cannot enforce are refused, not ignored", () => {
   for (const permission of [
     { allow: [], deny: ["Bash(sudo:*)"], default: "allow" as const },
     { allow: ["Bash(npm test)"], deny: [], default: "escalate" as const },
+    { ...escalate, mode: "smart-approve" as const, deny: ["Write"] },
+    { ...escalate, mode: "auto-approve" as const },
   ]) {
     assert.throws(() => buildVibeArguments({ model: "m", cwd: "/w", permission, outputDir: "/o" }), VibeAdapterError);
   }
@@ -383,7 +408,7 @@ test("supervisor runs a Vibe agent end to end with structured results and estima
     env: {},
     sourcePath: "test-fixture",
   };
-  const roster: ModelRoster = { claude: [], codex: [], opencode: [], antigravity: [], cursor: [], copilot: [], vibe: [{ name: "devstral-2" }] };
+  const roster: ModelRoster = { claude: [], codex: [], opencode: [], antigravity: [], cursor: [], copilot: [], vibe: [{ name: "devstral-2", upstreamModel: "test", provider: "mistral", thinkingLevels: ["high", "off"], defaultEffort: "high" }] };
   const { adapter } = await fixtureAdapter();
   const usage = new UsageLedger();
   const supervisor = new Supervisor({
@@ -401,6 +426,7 @@ test("supervisor runs a Vibe agent end to end with structured results and estima
     });
     assert.equal(result["status"], "completed");
     assert.equal(result["backend"], "vibe");
+    assert.equal(result["effort"], "high");
     assert.deepEqual(result["structured_result"], { ok: true });
     const resumed = await supervisor.sendMessage({ agent: result["agent_id"] as string, prompt: "SECOND" });
     assert.equal(resumed["status"], "completed");
@@ -414,8 +440,12 @@ test("supervisor runs a Vibe agent end to end with structured results and estima
     assert.ok(Math.abs((remaining.vibe?.costUsd ?? 0) - (1 - 0.0084)) < 1e-9, "estimates still count against a cost allowance");
 
     await assert.rejects(
-      supervisor.spawnAgent({ agent: "vibe-general", prompt: "x", description: "d", effort: "high" }),
-      /does not honor effort/,
+      supervisor.sendMessage({ agent: String(result.agent_id), prompt: "x", effort: "off" }),
+      /new agent to change effort/,
+    );
+    await assert.rejects(
+      supervisor.spawnAgent({ agent: "vibe-general", prompt: "x", description: "d", effort: "low" }),
+      /Unsupported Vibe effort/,
     );
   } finally {
     await adapter.closeAll();
@@ -440,4 +470,41 @@ test("models.yaml may omit vibe, and a vibe roster and agent config load", async
   assert.equal(config.backend, "vibe");
   assert.deepEqual(config.permission.allow, []);
   assert.deepEqual(config.permission.deny, [], "the sample config must be one the Vibe adapter accepts");
+});
+
+test("Vibe fails a completed turn when the export contradicts the requested effort", async () => {
+  const { adapter } = await fixtureAdapter();
+  try {
+    const { agentId } = await adapter.spawn(spawnRequest(await tempDir("effort"), "CATALOG", {
+      model: "mistral-medium-3.5", modelProvider: "mistral", vibeUpstreamModel: "mistral-vibe-cli-latest", reasoningEffort: "off",
+    }));
+    const events = await eventsThrough(adapter, agentId, completedTurn);
+    assert.equal(completion(events).status, "failed");
+    assert.ok(events.some(event => event.type === "error" && event.data.code === "VIBE_EFFORT_MISMATCH"));
+  } finally {
+    await adapter.closeAll();
+  }
+});
+
+test("Vibe backend default and roster metadata enable session overrides without guessing alias identities", async () => {
+  const file = path.join(await tempDir("defaults"), "models.yaml");
+  await writeFile(file, `defaultEffort: { vibe: high }
+models:
+  claude: []
+  codex: []
+  opencode: []
+  vibe:
+    - { name: fast, provider: mistral, upstreamModel: upstream, thinkingLevels: [off, high] }
+    - unknown
+`);
+  const { roster } = await loadModelsFile(file);
+  const registry = new ConfigRegistry([{
+    name: "worker", backend: "vibe", description: "test", systemPrompt: "", permission: escalate, env: {}, sourcePath: file,
+  }], roster);
+  const input = { agent: "worker", model: "fast" };
+  assert.equal(registry.resolveAgent(input).reasoningEffort, "high");
+  const overridden = registry.resolveAgent({ ...input, reasoningEffort: "off" });
+  assert.equal(overridden.reasoningEffort, "off");
+  assert.equal(overridden.vibeUpstreamModel, "upstream");
+  assert.throws(() => registry.resolveAgent({ ...input, model: "unknown" }), /provider, upstreamModel and thinkingLevels/);
 });

@@ -44,6 +44,20 @@ person's own files only with their yes, show diffs, and keep their comments and 
 
 Releases that change `models.yaml` or agent-config semantics must add a dated note here:
 
+- *2026-12-30, Vibe approval policies.* Existing configs with no `permission.mode` keep
+  their defaults. With Vibe 3.2.9, choose `ask`, `accept-edits`, `smart-approve` or
+  `auto-approve` in the agent's `permission.mode` and start a new agent. See
+  [Vibe approval policies](README.md#vibe-approval-policies) for ACP and headless behavior.
+  Remove any previously ignored Claude mode from Vibe definitions. For effort settings,
+  check `live.roster_effort_mismatches` in `list_models(backend="vibe", live=true)`.
+  The picker can offer different levels from an earlier CLI export.
+
+- *2026-12-12, OpenCode and Vibe effort.* Existing rosters keep their defaults. To opt in,
+  set `defaultEffort` per backend or model in `models.yaml`, or pass `effort` at spawn.
+  OpenCode v2 uses model variants. For Vibe, copy the alias's provider, upstream model and
+  thinking levels from the last CLI export as shown in [Reasoning effort](README.md#reasoning-effort).
+  Vibe keeps the selected level for the session.
+
 - *2026-11-14, `.subagents/` and `.agents/` are no longer tracked.* The repo now ships only templates
   (`.subagents/<name>.md.example`, `.subagents/models.yaml.example`,
   `.agents/agents/<name>.md.example`), and the rest of `.subagents/` and `.agents/` is gitignored. This

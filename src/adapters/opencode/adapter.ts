@@ -92,6 +92,7 @@ interface OpenCodeSession {
   readonly directory: string;
   /** v2: the model the server-side session is currently set to ("provider/model"), if known. */
   model: string | undefined;
+  variant?: string | undefined;
   /** v2: id of the user message the current turn's prompt created, and when it was sent (ms epoch). */
   promptMessageId: string | undefined;
   promptStartedAt: number;
@@ -144,12 +145,13 @@ export class OpenCodeAdapter implements BackendAdapter {
   async spawn(request: SpawnRequest): Promise<AdapterTurn> {
     validateRequest(request.model, request.cwd);
     const baseUrl = await this.#ensureServer();
+    await this.#validateVariant(baseUrl, request.model, request.reasoningEffort);
     let sessionId: string;
     if (this.#protocol === "v2") {
       const { providerID, modelID } = parseModel(request.model);
       const created = await this.#fetchJson(baseUrl, "POST", "/api/session", {
         location: { directory: request.cwd },
-        model: { providerID, id: modelID },
+        model: { providerID, id: modelID, variant: request.reasoningEffort },
       });
       sessionId = requireString(isRecord(created) ? created.data : undefined, "id", "session creation response id");
     } else {
@@ -160,6 +162,7 @@ export class OpenCodeAdapter implements BackendAdapter {
       cwd: request.cwd,
       directory: request.cwd,
       model: this.#protocol === "v2" ? request.model : undefined,
+      variant: request.reasoningEffort,
       promptMessageId: undefined,
       promptStartedAt: 0,
       promptSending: false,
@@ -178,13 +181,14 @@ export class OpenCodeAdapter implements BackendAdapter {
     this.#sessions.set(sessionId, session);
     this.#emit(sessionId, "thread.started", { threadId: sessionId, turnId: session.turnId });
     session.pumpDone = this.#pump(baseUrl, sessionId, session);
-    await this.#sendPrompt(baseUrl, sessionId, session, request.model, request.prompt, request.timeoutMs);
+    await this.#sendPrompt(baseUrl, sessionId, session, request.model, request.reasoningEffort, request.prompt, request.timeoutMs);
     return { agentId: sessionId, turnId: session.turnId, backend: this.backend };
   }
 
   async resume(request: ResumeRequest): Promise<AdapterTurn> {
     validateRequest(request.model, request.cwd);
     const baseUrl = await this.#ensureServer();
+    await this.#validateVariant(baseUrl, request.model, request.reasoningEffort);
     let session = this.#sessions.get(request.agentId);
     if (!session) {
       // Rejoin an existing server-side session (e.g. after this adapter instance restarted).
@@ -222,7 +226,7 @@ export class OpenCodeAdapter implements BackendAdapter {
       session.turnId = randomUUID();
       session.terminal = false;
     }
-    await this.#sendPrompt(baseUrl, request.agentId, session, request.model, request.prompt, request.timeoutMs);
+    await this.#sendPrompt(baseUrl, request.agentId, session, request.model, request.reasoningEffort, request.prompt, request.timeoutMs);
     return { agentId: request.agentId, turnId: session.turnId, backend: this.backend };
   }
 
@@ -424,7 +428,19 @@ export class OpenCodeAdapter implements BackendAdapter {
     return baseUrl;
   }
 
-  async #sendPrompt(baseUrl: string, sessionId: string, session: OpenCodeSession, model: string, prompt: string, timeoutMs?: number): Promise<void> {
+  async #validateVariant(baseUrl: string, model: string, variant: string | undefined): Promise<void> {
+    if (variant === undefined) return;
+    if (this.#protocol !== "v2") throw new OpenCodeAdapterError("OpenCode effort requires the v2 API");
+    const result = await this.#fetchJson(baseUrl, "GET", "/api/model", undefined, false,
+      AbortSignal.timeout(this.#options.liveSectionTimeoutMs ?? DEFAULT_LIVE_SECTION_TIMEOUT_MS));
+    const entries = isRecord(result) && Array.isArray(result.data) ? result.data : [];
+    const variants = entries.flatMap(summarizeModel).find(entry => entry.id === model)?.variants ?? [];
+    if (!variants.includes(variant)) {
+      throw new OpenCodeAdapterError(`Unsupported OpenCode variant "${variant}" for ${model}. Available variants: ${variants.join(", ") || "none"}`);
+    }
+  }
+
+  async #sendPrompt(baseUrl: string, sessionId: string, session: OpenCodeSession, model: string, variant: string | undefined, prompt: string, timeoutMs?: number): Promise<void> {
     const { providerID, modelID } = parseModel(model);
     if (this.#protocol === "v2") {
       // Reset the turn markers before the pump can see `turnInFlight`, and keep it off the log until
@@ -448,14 +464,18 @@ export class OpenCodeAdapter implements BackendAdapter {
     }
     if (this.#protocol === "v2") {
       // v2 fixes the model on the session, not per prompt: switch only when it differs from the one set.
-      if (session.model !== model) {
+      if (session.model !== model || session.variant !== variant) {
         try {
-          await this.#fetchJson(baseUrl, "POST", `/api/session/${sessionId}/model`, { model: { providerID, id: modelID } });
+          await this.#fetchJson(baseUrl, "POST", `/api/session/${sessionId}/model`, { model: { providerID, id: modelID, variant } });
         } catch (error) {
           session.promptSending = false;
+          session.turnInFlight = false;
+          session.terminal = true;
+          clearTimeout(session.timeout);
           throw error;
         }
         session.model = model;
+        session.variant = variant;
       }
       try {
         session.promptStartedAt = Date.now();

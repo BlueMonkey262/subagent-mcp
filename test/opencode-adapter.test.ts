@@ -502,3 +502,25 @@ test("v2: a hung usage endpoint times out on its own and the model list still co
     fake.close();
   }
 });
+
+test("v2: validates variants before creation and switches effort on the same model", async () => {
+  const fake = new FakeV2();
+  fake.models = [{ providerID: "openai", id: "test", variants: [{ id: "low" }, { id: "high" }] }];
+  const adapter = new OpenCodeAdapter({ baseUrl: await fake.listen(), protocol: "v2", password: PASSWORD, ...fast });
+  const input = request({ model: "openai/test", reasoningEffort: "high" });
+  try {
+    await assert.rejects(adapter.spawn({ ...input, reasoningEffort: "max" }), /Available variants: low, high/);
+    assert.equal(fake.calls.some(call => call.method === "POST"), false);
+    const { agentId } = await adapter.spawn(input);
+    assert.deepEqual(fake.calls.find(call => call.path === "/api/session")?.body,
+      { location: { directory: "/tmp" }, model: { providerID: "openai", id: "test", variant: "high" } });
+    fake.push({ id: "msg_idle", type: "idle", time: { created: Date.now() }, outcome: "succeeded" });
+    await nextEvent(adapter.events(agentId)[Symbol.asyncIterator](), "turn.completed");
+    await adapter.resume({ ...input, agentId, reasoningEffort: "low" });
+    assert.deepEqual(fake.calls.find(call => call.path === `/api/session/${agentId}/model`)?.body,
+      { model: { providerID: "openai", id: "test", variant: "low" } });
+  } finally {
+    await adapter.closeAll();
+    fake.close();
+  }
+});

@@ -15,6 +15,7 @@ interface ExecutionMeta {
   checkpointAt?: string;
   worktree?: Worktree;
   permission?: PermissionConfig;
+  vibePermissionMode?: PermissionConfig["mode"];
   schema?: Record<string, unknown>;
   structured?: unknown;
   validation_errors?: unknown;
@@ -128,6 +129,14 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 const MAX_UNDELIVERED_PINGS = 100;
 
 export type ToolAgentState = "starting" | "running" | "needs_approval" | "completed" | "interrupted" | "failed";
+
+function effortCacheWarning(model: string): string {
+  const provider = model.split("/")[0];
+  const detail = provider === "anthropic" ? "Claude thinking or effort changes can invalidate message and earlier cache breakpoints."
+    : provider === "openai" ? "Changing top-level OpenAI reasoning effort can change the cached prompt prefix."
+    : `Cache reuse across variant changes is unverified for ${model}.`;
+  return `OpenCode effort changed. ${detail} Budget for an uncached turn.`;
+}
 
 interface AgentRecord {
   meta: ExecutionMeta;
@@ -605,9 +614,18 @@ export class Supervisor {
       });
       const offered = new Set(models.map((model) => model.id));
       const roster = this.#registry.listModels(adapter.backend) as readonly ModelEntry[];
+      // The roster controls which overrides the operator allows. Show drift without widening it.
+      const mismatches = adapter.backend === "vibe" && info.source === "vibe-acp model picker" ? roster.flatMap(entry => {
+        const levels = models.find(model => model.id === entry.name)?.thinking_levels;
+        if (!entry.thinkingLevels || !Array.isArray(levels)) return [];
+        const configured = entry.thinkingLevels;
+        if (configured.every(level => levels.includes(level)) && levels.every(level => configured.includes(level))) return [];
+        return [{ model: entry.name, configured, offered: levels }];
+      }) : [];
       // Entries routed to a custom provider (e.g. endpoint models) are outside the backend's own catalog.
       const missing = roster.filter((entry) => entry.provider === undefined && !offered.has(entry.name)).map((entry) => entry.name);
-      return { ...info, models, ...(missing.length === 0 ? {} : { roster_not_offered: missing }) };
+      return { ...info, models, ...(missing.length === 0 ? {} : { roster_not_offered: missing }),
+        ...(mismatches.length ? { roster_effort_mismatches: mismatches } : {}) };
     } catch (error) {
       return { error: error instanceof Error ? error.message : String(error) };
     } finally {
@@ -722,6 +740,12 @@ export class Supervisor {
     const configs = await Promise.all(this.#registry.listAgents().map(async config => {
       const base = { name: config.name, source_path: config.sourcePath,
         backend: config.backend, model: config.model, effort: config.reasoningEffort, capabilities: capabilities(config.backend),
+        ...(config.backend === "vibe" ? {
+          vibe_transport: config.vibeTransport ?? "cli",
+          permission_mode: config.permission.mode ?? (config.vibeTransport === "acp" ? "ask" :
+            config.permission.default === "allow" ? "auto-approve" : "read-only"),
+          permission_default: config.permission.default,
+        } : {}),
         ...(config.antigravityAgent === undefined ? {} : { antigravity_agent: config.antigravityAgent }),
         ...(config.antigravityAgentFile === undefined ? {} : { antigravity_agent_file: config.antigravityAgentFile }),
         ...this.#configBlock(config.backend, config.model) };
@@ -1191,6 +1215,7 @@ export class Supervisor {
         prompt: input.prompt + (input.result_schema ? '\nReturn only JSON matching this schema: ' + JSON.stringify(input.result_schema) : ''),
         description: input.description,
         model: resolved.model,
+        ...(resolved.vibeUpstreamModel === undefined ? {} : { vibeUpstreamModel: resolved.vibeUpstreamModel }),
         ...(resolved.modelProvider === undefined ? {} : { modelProvider: resolved.modelProvider }),
         ...(resolved.antigravityAgent === undefined ? {} : { antigravityAgent: resolved.antigravityAgent }),
         ...(resolved.antigravityAgentFile === undefined ? {} : { antigravityAgentFile: resolved.antigravityAgentFile }),
@@ -1211,6 +1236,7 @@ export class Supervisor {
       const name = picked.name;
       const record: AgentRecord = {
         meta: { turn: 1, history: [], notify, ...(input.codexThread ? { codexThread: input.codexThread } : {}), ...(input.permission ? { permission } : {}), ...(worktree ? { worktree } : {}),
+          ...(resolved.backend === "vibe" && permission.mode ? { vibePermissionMode: permission.mode } : {}),
           ...(input.group_id ? { group_id: input.group_id } : {}),
           ...(input.ensemble ? { ensemble: { id: input.ensemble.id, role: input.ensemble.role } } : {}),
           ...(input.result_schema ? { schema: input.result_schema } : {}),
@@ -1263,6 +1289,9 @@ export class Supervisor {
     this.#assertConfigValid();
     this.checkLiveness();
     const record = this.#requireRecord(input.agent);
+    if (record.backend === "vibe" && input.effort !== undefined && input.effort !== record.effort) {
+      throw new SupervisorError("Vibe fixes thinking at session creation. Spawn a new agent to change effort.");
+    }
     if (input.notify !== undefined) {
       record.meta.notify = resolveNotify(input.notify);
       record.updatedAt = new Date().toISOString();
@@ -1377,29 +1406,25 @@ export class Supervisor {
       agent: record.agentConfig,
       model: record.model,
       backend: record.backend,
+      resume: true,
       ...(effort === undefined ? {} : { reasoningEffort: effort }),
     });
+    if (record.backend === "vibe" && resolved.permission.mode !== record.meta.vibePermissionMode) {
+      throw new SupervisorError("The Vibe approval policy changed since this agent started. Spawn a new agent with the current configuration.");
+    }
+    if (record.backend === "vibe" && resolved.reasoningEffort !== record.effort) {
+      throw new SupervisorError("Vibe thinking changed in the agent definition. Spawn a new session.");
+    }
     const definition = await this.#captureAgentDefinition(resolved, record.cwd, record.meta.agentDefinition, allowDefinitionChange);
     if (definition !== undefined) record.meta.agentDefinition = definition;
     const childEnv = childDepthEnv(process.env);
     const timeoutSeconds = timeout ?? resolved.timeout ?? record.timeoutSeconds;
-    record.timeoutSeconds = timeoutSeconds;
-    record.timedOut = false;
-    if (resolved.reasoningEffort !== undefined) record.effort = resolved.reasoningEffort;
-    record.meta.turn += 1;
-    delete record.result;
-    delete record.usage;
-    // A new turn starts clean: an error from the previous turn (for example a permission denial)
-    // must not stick to this resume, including when #pump delivers a queued message. #deliverResume
-    // already cleared `lastError`/`lastErrorTurn` up front, so only the persistence flag is left.
-    delete record.lastErrorPersists;
-    delete record.meta.structured;
-    delete record.meta.validation_errors;
     const resumed = await adapter.resume({
       agentId: record.id,
       prompt: prompt + (record.meta.schema ? '\nReturn only JSON matching this schema: ' + JSON.stringify(record.meta.schema) : ''),
       cwd: record.cwd,
       model: record.model,
+      ...(resolved.vibeUpstreamModel === undefined ? {} : { vibeUpstreamModel: resolved.vibeUpstreamModel }),
       ...(resolved.modelProvider === undefined ? {} : { modelProvider: resolved.modelProvider }),
       ...(resolved.antigravityAgent === undefined ? {} : { antigravityAgent: resolved.antigravityAgent }),
       ...(resolved.antigravityAgentFile === undefined ? {} : { antigravityAgentFile: resolved.antigravityAgentFile }),
@@ -1412,6 +1437,23 @@ export class Supervisor {
       ...(timeoutSeconds === null ? {} : { timeoutMs: timeoutSeconds * 1000 }),
       ...(resolved.reasoningEffort === undefined ? {} : { reasoningEffort: resolved.reasoningEffort }),
     });
+    record.timeoutSeconds = timeoutSeconds;
+    record.timedOut = false;
+    if (record.backend === "opencode") {
+      if (resolved.reasoningEffort !== record.effort) {
+        record.warning = effortCacheWarning(record.model);
+      } else delete record.warning;
+    }
+    if (resolved.reasoningEffort !== undefined) record.effort = resolved.reasoningEffort;
+    record.meta.turn += 1;
+    delete record.result;
+    delete record.usage;
+    // A new turn starts clean: an error from the previous turn (for example a permission denial)
+    // must not stick to this resume, including when #pump delivers a queued message. #deliverResume
+    // already cleared `lastError`/`lastErrorTurn` up front, so only the persistence flag is left.
+    delete record.lastErrorPersists;
+    delete record.meta.structured;
+    delete record.meta.validation_errors;
     (record.turnIds ??= new Map()).set(resumed.turnId, record.meta.turn);
     record.currentTurnId = resumed.turnId;
     this.#usage.recordResume(record.backend, record.model);
@@ -1696,7 +1738,7 @@ export class Supervisor {
               try {
                 if (pending.codexThread === undefined) delete record.meta.codexThread;
                 else record.meta.codexThread = pending.codexThread;
-                await this.#deliverResume(record, adapter, pending.prompt, pending.effort, pending.timeout,
+                await this.#deliverResume(record, adapter, pending.prompt, pending.effort ?? record.effort, pending.timeout,
                   pending.allowDefinitionChange === true);
               } catch (error) {
                 // Every supervisor error (a blocked model/config, an Antigravity definition change,

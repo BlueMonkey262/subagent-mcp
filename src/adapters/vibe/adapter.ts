@@ -52,8 +52,26 @@ export class VibeAdapter implements BackendAdapter {
     return this.#for(agentId).approve(agentId, resolution);
   }
 
-  providerInfo(): Promise<ProviderInfo> {
-    return this.cli.providerInfo();
+  async providerInfo(signal?: AbortSignal): Promise<ProviderInfo> {
+    const cached = await this.cli.providerInfo();
+    const picker = await this.acp.picker(signal).catch(() => undefined);
+    signal?.throwIfAborted();
+    if (!picker?.models.some(model => model.thinking_levels?.length)) {
+      return { ...cached, note: cached.models
+        ? "Vibe ACP picker unavailable. Exported thinking levels may be generic or stale."
+        : "Vibe ACP picker unavailable and no CLI export cached. Run a Vibe CLI agent to populate the cache." };
+    }
+    // The picker knows available levels. Only the export carries prices, provider and context.
+    const models = picker.models.map(model => {
+      const previous = cached.models?.find(entry => entry.id === model.id && entry.upstream_model === model.upstream_model);
+      if (!previous) return model;
+      const { thinking, thinking_levels, ...metadata } = previous;
+      return { ...metadata, ...model };
+    });
+    return {
+      ...picker, source: "vibe-acp model picker", seen_at: new Date().toISOString(), models,
+      ...(cached.models ? { export_seen_at: cached.seen_at, cost_basis: cached.cost_basis } : {}),
+    };
   }
 
   async closeAll(): Promise<void> {

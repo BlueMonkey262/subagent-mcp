@@ -84,6 +84,14 @@ the spawn itself with the export's message and stderr. No session ID is ever gue
 Headless Vibe has no approval channel: a call that would need approval is denied and the model is
 told so. `approve()` is unsupported and `relaysDenyMessage` is false.
 
+With an explicit `permission.mode`, the CLI passes `--approval-policy <mode>` on new and
+resumed turns. Vibe 3.2.9 supports `ask`, `accept-edits`, `smart-approve` and `auto-approve`.
+Explicit policies leave project trust and tool selection to Vibe. In a local mock-provider
+test, Smart Approve ran a write classified safe and denied one that needed a prompt.
+See [Vibe approval policies](../../README.md#vibe-approval-policies).
+
+When `permission.mode` is absent, the original profiles still apply.
+
 | `permission.default` | Flags | Effect |
 | --- | --- | --- |
 | `allow` | `--auto-approve --trust` | Every tool call runs. `--trust` loads the project's `.vibe/` config and `AGENTS.md`, which can run hooks and MCP servers: no wider than auto-approved shell access. Use `isolation: worktree`; a worktree separates changes, it is not a sandbox. |
@@ -118,8 +126,10 @@ The export's `config.models` lists every alias Vibe offered for the run (`alias`
 upstream `name`, `input_price`/`output_price`/`cached_input_price` per million tokens, `thinking`,
 `thinking_levels`, `max_context_length`), and `config.active_model` names the alias used (empty on a
 resumed run, which keeps its session's model). The adapter keeps the latest catalog (cached in
-`.subagents/memory/vibe-models.json`) and serves it as `list_models` live data, and tags each turn's
-usage with the alias's `provider` so usage can be grouped by provider.
+`vibe-models.json` in the host state directory) and tags each turn's usage with the alias's
+`provider`. The raw export can list generic `thinking_levels` for custom aliases. Live
+`list_models` uses the [ACP picker](vibe-acp.md#model-discovery) for levels and the export
+for metadata on matching aliases. If ACP is unavailable, a note identifies the fallback.
 
 ## Limits
 
